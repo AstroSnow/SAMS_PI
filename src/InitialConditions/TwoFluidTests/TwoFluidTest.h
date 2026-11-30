@@ -83,6 +83,8 @@ namespace examples
             bool nlevel = false;
             bool nlevel_subcycle = true;       // false: one explicit step per source step (time step limited)
             bool nlevel_test_advection = false;// test: populations only advected, no ionisation/recombination
+            bool nlevel_balance_heating = false;// n-level with ionisation_potential: A_heat = initial loss per cell
+            bool nlevel_radiation = true;      // n-level: radiative rates of the T_rad field (false: collisions only)
             SAMS::T_dataType n0 = 1.0e16;    // reference electron number density [cm^-3] (rates only)
             // Half domain x in [0, x_half] with a symmetry plane at x = 0 (the current sheet), as in PIP's
             // original shock_tube_ion set-up (flag_bnd(1) = 3). The mirror symmetry is then exact by

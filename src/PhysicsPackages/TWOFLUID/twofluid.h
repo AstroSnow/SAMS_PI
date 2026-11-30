@@ -15,6 +15,7 @@
 #include <vector>
 #include "constants.h"
 #include "pp/parallelWrapper.h"
+#include "nlevel_rates.h"
 #include "mpiManager.h"
 #include "checkpoint.h"
 #include "variableDef.h"
@@ -90,6 +91,15 @@ namespace TWOFLUID
         // test of the level remap only: no ionisation/recombination exchange and no population update, so the
         // fractions are only carried with the neutrals (uniform fractions must stay uniform to round-off)
         bool nlevel_test_advection = false;
+        // n-level energy (with ionisation_potential): the plasma thermal energy changes by I_j - I_i for every
+        // collisional transition i -> j (ionisation and excitation cost, three-body recombination and
+        // de-excitation return), plus, with radiation and nlevel_photo_heating, the photon excess of each
+        // photoionisation and minus the electron kinetic energy of each radiative recombination. Radiative
+        // bound-bound transitions do not change it (their energy leaves or arrives as photons).
+        // nlevel_balance_heating: add a constant heating equal to the initial loss in each cell (A_heat), as the
+        // IRIP model does; off by default (PIP's n-level model has none).
+        bool nlevel_photo_heating = true;
+        bool nlevel_balance_heating = false;
         SAMS::T_dataType nlevel_subcycle_cfl = 0.5;
         int nlevel_max_subcycles = 100000;
         SAMS::T_dataType nlevel_advance_dt = 0.0;   // internal: > 0 while a source application advances the populations
@@ -120,6 +130,10 @@ namespace TWOFLUID
         LARE::hostPlaneArray radiative_excitation_rates;    // [n_lower][n_upper]
         LARE::hostPlaneArray radiative_de_excitation_rates; // [n_lower][n_upper]
         LARE::hostLineArray radiative_ionisation_rates;     // [n_lower]
+        // n-level energy terms (computed from the tables' assumptions at start-up, see nlevel_rates.h):
+        LARE::hostPlaneArray recombination_energy;          // [n_tsample][n_lower] mean electron KE per radiative recombination [eV]
+        double photoionisation_excess[7] = {0};             // [level] mean photon energy above threshold [eV]
+        LARE::volumeArray4D level_heat;                     // per cell: thermal energy gain rate per unit N_i (simulation units)
         
         //Physical parameters
         SAMS::T_dataType  T0=10000.0;//data.T_reference; //Reference temperature
@@ -290,6 +304,17 @@ namespace TWOFLUID
                 for (T_indexType iz = 1; iz <= nz; ++iz) for (T_indexType iy = 1; iy <= ny; ++iy) for (T_indexType ix = 1; ix <= nx; ++ix)
                     eint[ix] += data.rho(ix, iy, iz) * data.energy_ion(ix, iy, iz) * data.cv(ix, iy, iz)
                               + dn.rho(ix, iy, iz) * dn.energy(ix, iy, iz) * data.cv(ix, iy, iz);   // same grid: plasma cv
+                // n-level with its energy terms: include the energy stored in ionisation and excitation (relative to
+                // the ground state), which the level transitions exchange with the thermal energy
+                if (se_ps && se_ps->ion_rec_nlevel && se_ps->ionisation_potential) {
+                    const double ev_to_sim = se_ps->phi_hat/13.6;
+                    for (T_indexType iz = 1; iz <= nz; ++iz) for (T_indexType iy = 1; iy <= ny; ++iy) for (T_indexType ix = 1; ix <= nx; ++ix) {
+                        double e = data.rho(ix, iy, iz) * nlevel::E_ION_EV[1];
+                        for (int l = 1; l <= nlevel::N_BOUND; ++l)
+                            e += dn.rho(ix, iy, iz) * se_ps->level_populations(ix, iy, iz, l) * (nlevel::E_ION_EV[1] - nlevel::E_ION_EV[l]);
+                        eint[ix] += e * ev_to_sim * data.cv(ix, iy, iz);
+                    }
+                }
                 for (T_indexType iz = 1; iz <= nz; ++iz) for (T_indexType iy = 1; iy <= ny; ++iy) for (T_indexType ix = 0; ix <= nx; ++ix) {
                     double mp = 0.0, mn = 0.0;
                     for (int a = 0; a <= 1; ++a) for (int b = 0; b <= 1; ++b) for (int c = 0; c <= 1; ++c) {
@@ -302,7 +327,10 @@ namespace TWOFLUID
                     ekin[ix] += w * 0.0625 * (mp * v2p + mn * v2n);   // (1/8 of the 8-cell mass) * |v|^2 / 2
                 }
             }
-            void sourceEnergyBefore(LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dn) {
+            const data_two_fluid_source *se_ps = nullptr;   // for the n-level potential energy in sourceEnergyMeasure
+            void sourceEnergyBefore(LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dn,
+                                    const data_two_fluid_source &ps) {
+                se_ps = &ps;
                 sourceEnergyMeasure(data, dn, se_int0, se_kin0);
             }
             void sourceEnergyAfter(LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dn,
@@ -476,6 +504,11 @@ namespace TWOFLUID
                 if (plasma_source.ion_rec_nlevel) {
                     set_reference_recombination(data,plasma_source);
                     initialise_level_populations(data,dataNeutral,plasma_source);
+                    if (plasma_source.ionisation_potential && plasma_source.nlevel_balance_heating) {
+                        // A_heat = the initial net loss in each cell (ion_loss of the initial state)
+                        ion_rec_rates_nlevel(data,dataNeutral,plasma_source);
+                        set_bc_heating(data,plasma_source);
+                    }
                 }
                 if (plasma_source.ion_rec_empirical) {
                     // A_heat = phi_I at t = 0 (eq. 18): the rates (and hence ion_loss) must exist first
@@ -533,6 +566,9 @@ namespace TWOFLUID
                 } else {
                     //Explicit time integration
                     plasma_source.substep_dt=0.5*data.dt;//0.5 from strang split.
+                    // (measured before the sources are evaluated: with the n-level model that evaluation already
+                    // advances the level populations)
+                    if (plasma_source.check_source_energy) sourceEnergyBefore(data, dataNeutral, plasma_source);
                     if (plasma_source.ion_rec_empirical || plasma_source.ion_rec_nlevel) {
                         // With ionisation/recombination the sources are recomputed here instead of reusing those of
                         // the previous half-step: the IR updates divide by the mass AFTER the update, which the
@@ -543,7 +579,6 @@ namespace TWOFLUID
                         get_two_fluid_source(data,dataNeutral,plasma_source);
                         plasma_source.nlevel_advance_dt = 0.0;
                     }
-                    if (plasma_source.check_source_energy) sourceEnergyBefore(data, dataNeutral);
                     apply_two_fluid_source(data,dataNeutral,plasma_source);
                     if (plasma_source.check_source_energy) sourceEnergyAfter(data, dataNeutral, plasma_source, timeData);
                 }
@@ -592,11 +627,11 @@ namespace TWOFLUID
                 } else {
                     //Explicit time integration
                     plasma_source.substep_dt=0.5*data.dt;//0.5 from strang split.
+                    if (plasma_source.check_source_energy) sourceEnergyBefore(data, dataNeutral, plasma_source);
                     get_ac(data,dataNeutral,plasma_source);
                     plasma_source.nlevel_advance_dt = plasma_source.substep_dt;   // n-level populations
                     get_two_fluid_source(data,dataNeutral,plasma_source);
                     plasma_source.nlevel_advance_dt = 0.0;
-                    if (plasma_source.check_source_energy) sourceEnergyBefore(data, dataNeutral);
                     apply_two_fluid_source(data,dataNeutral,plasma_source);
                     if (plasma_source.check_source_energy) sourceEnergyAfter(data, dataNeutral, plasma_source, timeData);
                 }

@@ -150,6 +150,7 @@ namespace TWOFLUID
 //printf("after Levels \n");
 //debug_rates(plasma_source,"after populations");
         
+        varRegistry.registerVariable<LARE::T_dataType>("level_heat", pw::arrayTags::accelerated, SAMS::dimension("X", ghosts), SAMS::dimension("Y", ghosts), SAMS::dimension("Z", ghosts), SAMS::dimension("species",0));
         varRegistry.registerVariable<LARE::T_dataType>("level_rates", pw::arrayTags::accelerated, SAMS::dimension("X", ghosts), SAMS::dimension("Y", ghosts), SAMS::dimension("Z", ghosts), SAMS::dimension("species",0), SAMS::dimension("species",0));
 
 }
@@ -237,6 +238,8 @@ namespace TWOFLUID
             pw::assign(plasma_source.level_populations, 0.0);
             varRegistry.fillPPArray("level_rates", plasma_source.level_rates);
             pw::assign(plasma_source.level_rates, 0.0);
+            varRegistry.fillPPArray("level_heat", plasma_source.level_heat);
+            pw::assign(plasma_source.level_heat, 0.0);
         }
         
         if (plasma_source.vertex_rates){
@@ -571,7 +574,7 @@ namespace TWOFLUID
                 plasma_source.ion_heating(ix,iy,iz)=-plasma_source.ion_loss(ix,iy,iz);
             }, Range(-1,data.nx+1), Range(-1,data.ny+1), Range(-1,data.nz+1));        
 
-            if (plasma_source.ionisation_potential) {
+            if (plasma_source.ionisation_potential && plasma_source.ion_rec_empirical) {
                 // In the uniform equilibrium state Gamma_ion = t_ir*xi_p0/xi_n0 and rho_n = xi_n0*rho_ref,
                 // so A_heat = t_ir*xi_p0*rho_ref*phi_hat
                 auto minOp = LAMBDA(SAMS::T_dataType &a, const SAMS::T_dataType &b) { a = portableWrapper::min(a, b); };
@@ -625,13 +628,32 @@ namespace TWOFLUID
             const double n0_m3 = plasma_source.n0*1.0e6/(plasma_source.xi_p0*plasma_source.rho_ref);
             const double t_unit = plasma_source.t_unit;
             const bool radiation = plasma_source.nlevel_radiation;
+            const bool energy = plasma_source.ionisation_potential;
+            const bool photo = radiation && plasma_source.nlevel_photo_heating;
+            const double ev_to_sim = plasma_source.phi_hat/13.6;   // eV per hydrogen mass -> simulation units
             using Range = portableWrapper::Range;
             portableWrapper::applyKernel(LAMBDA(LARE::T_indexType ix, LARE::T_indexType iy, LARE::T_indexType iz) {
                 const double T_sim = 0.5*data.gas_gamma*data.energy_ion(ix,iy,iz)*(data.gas_gamma-1.0);
                 const double T_K = T0*T_sim/T_norm;
                 const double n_e = data.rho(ix,iy,iz)*n0_m3;
-                double R[nlevel::N_STATES][nlevel::N_STATES];
-                nlevel::rate_matrix(plasma_source, T_K, n_e, radiation, R);
+                double R[nlevel::N_STATES][nlevel::N_STATES], Rc[nlevel::N_STATES][nlevel::N_STATES], rr[nlevel::N_STATES];
+                nlevel::rate_matrix(plasma_source, T_K, n_e, radiation, R, Rc, rr);
+                // thermal energy gain rate per unit N_i [simulation units]: q_i = sum_j Rc_ij (I_j - I_i) + photo terms
+                if (energy) {
+                    const double logT = std::log10(T_K);
+                    for (int i = 1; i <= nlevel::ION; ++i) {
+                        double q = 0.0;
+                        for (int j = 1; j <= nlevel::ION; ++j)
+                            if (j != i) q += Rc[i][j]*(nlevel::E_ION_EV[j] - nlevel::E_ION_EV[i]);
+                        if (photo && i <= nlevel::N_BOUND)
+                            q += plasma_source.radiative_ionisation_rates(i - plasma_source.level_offset)*plasma_source.photoionisation_excess[i];
+                        if (photo && i == nlevel::ION)
+                            for (int l = 1; l <= nlevel::N_BOUND; ++l)
+                                q -= rr[l]*nlevel::pow10_safe(nlevel::log10_table(plasma_source.grid_logT, logT,
+                                        [&](auto it) { return plasma_source.recombination_energy(it, l - plasma_source.level_offset); }));
+                        plasma_source.level_heat(ix,iy,iz,i) = q*t_unit*ev_to_sim;
+                    }
+                }
                 // rates per particle in simulation units, kept for the population update
                 for (int i = 1; i <= nlevel::ION; ++i)
                     for (int j = 1; j <= nlevel::ION; ++j)
@@ -659,9 +681,15 @@ namespace TWOFLUID
                 plasma_source.gm_ion(ix,iy,iz) = gion*t_unit;
                 plasma_source.level_populations(ix,iy,iz,nlevel::ION) =
                     data.rho(ix,iy,iz)/(data.rho(ix,iy,iz) + dataNeutral.rho(ix,iy,iz));
-                // energy exchange of the n-level model: not yet implemented
-                plasma_source.ion_loss(ix,iy,iz) = 0.0;
-                plasma_source.ion_heating(ix,iy,iz) = 0.0;
+                // energy exchange (energy density rate, simulation units): sum_i q_i N_i with the current populations
+                // (a source application that advances the populations replaces it with the average over the step)
+                double gain = 0.0;
+                if (energy) {
+                    const double rn = dataNeutral.rho(ix,iy,iz);
+                    for (int l = 1; l <= nlevel::N_BOUND; ++l) gain += plasma_source.level_heat(ix,iy,iz,l)*rn*f[l];
+                    gain += plasma_source.level_heat(ix,iy,iz,nlevel::ION)*data.rho(ix,iy,iz);
+                }
+                plasma_source.ion_loss(ix,iy,iz) = gain;
             }, Range(-1,data.nx+1), Range(-1,data.ny+1), Range(-1,data.nz+1));
             portableWrapper::fence();
             /*
@@ -876,7 +904,7 @@ fprintf(stdout, "  radiative_excitation     (%d->%d) : %e\n",
 //Get the source terms for the IR rates
     template<typename T_EOS>
  void PIP<T_EOS>::get_ion_rec_source_terms(LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral, data_two_fluid_source &plasma_source){	
-    const bool ion_potential_on = plasma_source.ionisation_potential && plasma_source.ion_rec_empirical;
+    const bool ion_potential_on = plasma_source.ionisation_potential && (plasma_source.ion_rec_empirical || plasma_source.ion_rec_nlevel);
     const bool vfh = plasma_source.vertex_frictional_heating;
     // Explicit update: velocities and specific energies change by (exchanged amount)/(NEW mass), which is the
     // exact conservative update (m' v' = m v + transfers, with m' = m + dt (ionisation - recombination)) and
@@ -1200,6 +1228,9 @@ void PIP<T_EOS>::advance_level_populations(LARE::LARE3DST<T_EOS>::simulationData
     auto rates = ps.level_rates;
     auto gm_ion = ps.gm_ion, gm_rec = ps.gm_rec;
     auto rho_p = data.rho, rho_n = dataNeutral.rho;
+    auto heat = ps.level_heat;
+    auto ion_loss = ps.ion_loss;
+    const bool energy = ps.ionisation_potential;
     constexpr int NS = nlevel::N_STATES, ION = nlevel::ION, NB = nlevel::N_BOUND;
     auto maxOp = LAMBDA(SAMS::T_dataType &a, const SAMS::T_dataType &b) { a = portableWrapper::max(a, b); };
     // returns the number of sub-steps used in the cell
@@ -1217,7 +1248,10 @@ void PIP<T_EOS>::advance_level_populations(LARE::LARE3DST<T_EOS>::simulationData
         long long n = 1;
         if (subcycle) n = static_cast<long long>(std::max(1.0, std::min(std::ceil(dt*rmax/cfl), static_cast<double>(nmax))));
         const double h = dt/static_cast<double>(n);
+        double q[NS], energy_sum = 0.0;   // thermal energy gained over the step (with the same Euler steps)
+        for (int i = 1; i <= ION; ++i) q[i] = energy ? heat(ix,iy,iz,i) : 0.0;
         for (long long s = 0; s < n; ++s) {
+            if (energy) for (int i = 1; i <= ION; ++i) energy_sum += h*q[i]*N[i];
             double dN[NS];
             for (int j = 1; j <= ION; ++j) {
                 double g = -N[j]*out[j];
@@ -1230,6 +1264,7 @@ void PIP<T_EOS>::advance_level_populations(LARE::LARE3DST<T_EOS>::simulationData
         for (int l = 1; l <= NB; ++l) nb += N[l];
         if (nb > 0.0) for (int l = 1; l <= NB; ++l) pops(ix,iy,iz,l) = N[l]/nb;
         if (rn > 0.0) gm_ion(ix,iy,iz) = std::max((N[ION] - rp)/dt + gm_rec(ix,iy,iz)*rp, 0.0)/rn;
+        if (energy) ion_loss(ix,iy,iz) = energy_sum/dt;   // average energy density rate over the step
         return static_cast<SAMS::T_dataType>(n);
     }, maxOp, SAMS::T_dataType(0.0), Range(-1, data.nx + 1), Range(-1, data.ny + 1), Range(-1, data.nz + 1));
     ps.nlevel_subcycles_max = std::max(ps.nlevel_subcycles_max, static_cast<double>(most));
@@ -1464,6 +1499,16 @@ void PIP<T_EOS>::two_fluid_read_rates(data_two_fluid_source &plasma_source){
     if (!read1D("radiative_ionisation_rates",    plasma_source.radiative_ionisation_rates,    n_lower)) { nc_close(ncid); return; }
 
     nc_close(ncid);
+
+    // Energy terms with the tables' assumptions (Kramers cross-section, Planck field at nlevel::T_RAD)
+    svManager.allocate(plasma_source.recombination_energy, T_range, lo_range);
+    for (size_t it = 0; it < n_tsamp; ++it)
+        for (size_t l = 0; l < n_lower; ++l)
+            plasma_source.recombination_energy(static_cast<LARE::T_indexType>(it), static_cast<LARE::T_indexType>(l)) =
+                nlevel::recombination_energy_eV(static_cast<int>(l) + plasma_source.level_offset,
+                                                std::pow(10.0, plasma_source.grid_logT(static_cast<LARE::T_indexType>(it))));
+    for (int l = 1; l <= nlevel::N_BOUND; ++l) plasma_source.photoionisation_excess[l] = nlevel::photoionisation_excess_eV(l);
+
     fprintf(stdout, "Rates read successfully. n_tsample=%zu, n_lower=%zu, n_upper=%zu, level_offset=%i\n",
             n_tsamp, n_lower, n_upper, plasma_source.level_offset);
 
@@ -1984,7 +2029,7 @@ void PIP<T_EOS>::checkSourceConservation(
     SAMS::T_dataType energy_scale = 0.0;       // sum of the magnitudes of the terms, for a relative error
 
     const bool ion_rec_on = plasma_source.ion_rec_empirical || plasma_source.ion_rec_nlevel;
-    const bool ion_potential_on = plasma_source.ionisation_potential && plasma_source.ion_rec_empirical;
+    const bool ion_potential_on = plasma_source.ionisation_potential && (plasma_source.ion_rec_empirical || plasma_source.ion_rec_nlevel);
 
     //
     // Use simple host arrays.
@@ -2630,6 +2675,11 @@ void PIP<T_EOS>::printConfiguration(typename LARE::LARE3DST<T_EOS>::simulationDa
         printf("  n-level populations    : %s\n", ps.nlevel_test_advection ? "ADVECTION TEST (no ionisation/recombination, populations only remapped)"
                                               : ps.implicit ? "in the implicit (PETSc) solve with the fluids"
                                               : ps.nlevel_subcycle ? "explicit, sub-cycled in each cell" : "explicit, one step (time step limited)");
+        printf("  n-level energy         : %s\n", !ps.ionisation_potential ? "off (ionisation_potential = false)"
+                                              : ps.nlevel_radiation && ps.nlevel_photo_heating ? "collisional + photoionisation heating + radiative recombination cooling"
+                                              : "collisional (ionisation, excitation, three-body recombination, de-excitation)");
+        if (ps.ionisation_potential)
+            printf("  n-level A_heat         : %s\n", ps.nlevel_balance_heating ? "on (balances the initial loss in each cell)" : "off");
         if (!ps.implicit && ps.nlevel_subcycle)
             printf("  n-level sub-cycling    : h R <= %g, at most %d sub-steps\n", static_cast<double>(ps.nlevel_subcycle_cfl), ps.nlevel_max_subcycles);
     }
@@ -2675,8 +2725,8 @@ void PIP<T_EOS>::printConfiguration(typename LARE::LARE3DST<T_EOS>::simulationDa
     };
     if (ps.ion_rec_empirical && ps.ion_rec_nlevel)
         warn("ion_rec_empirical and ion_rec_nlevel are both on; both sets of ionisation/recombination sources are computed.");
-    if (ps.ionisation_potential && !ps.ion_rec_empirical)
-        warn("ionisation_potential=true has no effect: it is only implemented for ion_rec_empirical.");
+    if (ps.ionisation_potential && !ps.ion_rec_empirical && !ps.ion_rec_nlevel)
+        warn("ionisation_potential=true has no effect without ionisation/recombination.");
     if (ps.implicit && !ps.collisions)
         warn("implicit=true with collisions=false: the implicit solve is skipped entirely.");
     if (ps.implicit && ps.substepping)

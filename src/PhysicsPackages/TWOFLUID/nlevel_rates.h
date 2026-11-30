@@ -47,6 +47,8 @@ namespace nlevel
     constexpr double EV = 1.602176634e-19;     // J
     constexpr double PI_C = 3.14159265358979323846;
     constexpr double LN10 = 2.302585092994046;
+    // Temperature of the radiation field of the radiative tables (sams_atomic_rates T_RAD); must match the table
+    constexpr double T_RAD = 5777.0;
 
     // log10 of a tabulated rate at log10(T), linear in log10 between table points (the tables are
     // smooth in log space). Returns -HUGE for a zero entry.
@@ -82,8 +84,11 @@ namespace nlevel
      * radiation: include the radiative rates (photo-excitation, -de-excitation, -ionisation, radiative
      * recombination) of the T_rad radiation field of the tables.
      */
+    // Optional outputs: Rcol, the collisional part of rates (the transitions that exchange energy with the
+    // electrons); rr[l], the radiative recombination rate per ion into level l (included in rates[ION][l]).
     template<typename T_ps>
-    inline void rate_matrix(const T_ps &ps, double T, double n_e, bool radiation, double rates[N_STATES][N_STATES])
+    inline void rate_matrix(const T_ps &ps, double T, double n_e, bool radiation, double rates[N_STATES][N_STATES],
+                            double (*Rcol)[N_STATES] = nullptr, double *rr = nullptr)
     {
         for (int i = 0; i < N_STATES; ++i) for (int j = 0; j < N_STATES; ++j) rates[i][j] = 0.0;
         const double logT = std::log10(T), kT = K_B * T, log_ne = std::log10(n_e);
@@ -94,6 +99,7 @@ namespace nlevel
                 const double dE = (E_ION_EV[l] - E_ION_EV[u]) * EV;
                 rates[l][u] = pow10_safe(log_ne + lq);
                 rates[u][l] = pow10_safe(log_ne + lq + std::log10(G_LEVEL[l] / G_LEVEL[u]) + dE / kT / LN10);
+                if (Rcol) { Rcol[l][u] = rates[l][u]; Rcol[u][l] = rates[u][l]; }
                 if (radiation) {
                     rates[l][u] += ps.radiative_excitation_rates(l - off, u - off);
                     rates[u][l] += ps.radiative_de_excitation_rates(l - off, u - off);
@@ -103,12 +109,87 @@ namespace nlevel
             const double lphi = log10_saha(l, T);
             rates[l][ION] = pow10_safe(log_ne + lS);
             rates[ION][l] = pow10_safe(2.0 * log_ne + lphi + lS);                 // three-body
+            if (Rcol) { Rcol[l][ION] = rates[l][ION]; Rcol[ION][l] = rates[ION][l]; }
+            if (rr) rr[l] = 0.0;
             if (radiation) {
                 const double lRR = log10_table(ps.grid_logT, logT, [&](auto it) { return ps.radiative_recombination_rates(it, l - off); });
                 rates[l][ION] += ps.radiative_ionisation_rates(l - off);
-                rates[ION][l] += pow10_safe(log_ne + lphi + lRR);                   // radiative
+                const double r = pow10_safe(log_ne + lphi + lRR);                   // radiative
+                rates[ION][l] += r;
+                if (rr) rr[l] = r;
             }
         }
+        if (Rcol) {   // zero the rest (the caller's array)
+            for (int i = 0; i < N_STATES; ++i) for (int j = 0; j < N_STATES; ++j)
+                if (i == 0 || j == 0 || i == j) Rcol[i][j] = 0.0;
+        }
+    }
+
+    // e^x E_1(x) for x > 0 (E_1 the exponential integral): series for x < 1, continued fraction (modified Lentz)
+    // otherwise. Scaled so that it neither under- nor overflows for the large arguments of cold plasma.
+    inline double e1_scaled(double x)
+    {
+        if (x < 1.0) {
+            double sum = 0.0, term = 1.0;
+            for (int k = 1; k < 100; ++k) {
+                term *= -x / k;
+                const double add = -term / k;
+                sum += add;
+                if (std::fabs(add) < 1e-17 * std::fabs(sum)) break;
+            }
+            return std::exp(x) * (-0.57721566490153286 - std::log(x) + sum);
+        }
+        // E_1(x) = e^{-x} / (x + 1/(1 + 1/(x + 2/(1 + 2/(x + ...))))) : standard continued fraction
+        const double tiny = 1e-300;
+        double b = x + 1.0, c = 1.0 / tiny, d = 1.0 / b, h = d;
+        for (int i = 1; i < 1000; ++i) {
+            const double a = -static_cast<double>(i) * i;
+            b += 2.0;
+            d = 1.0 / (a * d + b);
+            c = b + a / c;
+            const double del = c * d;
+            h *= del;
+            if (std::fabs(del - 1.0) < 1e-16) break;
+        }
+        return h;
+    }
+
+    // Mean energy [eV] given to the electrons per photoionisation from level l in the Planck field T_RAD: the
+    // photon energy above the threshold, <h nu - I_l>, with the Kramers cross-section (a ~ nu^-3) of the tables:
+    //     P_l ~ sum_{k>=1} E1(k x),  heating ~ sum_{k>=1} [ (kT_rad/k) e^{-k x} - I_l E1(k x) ],  x = I_l / kT_rad.
+    // (The cross-section scale cancels in the ratio.)
+    inline double photoionisation_excess_eV(int l, double T_rad = T_RAD)
+    {
+        const double kTr = K_B * T_rad / EV, I = E_ION_EV[l], x = I / kTr;
+        double num = 0.0, den = 0.0;
+        for (int k = 1; k < 10000; ++k) {
+            const double w = std::exp(-(k - 1) * x);   // relative to the k = 1 factor e^{-x}
+            const double e1s = e1_scaled(k * x);
+            const double dnum = w * (kTr / k - I * e1s), dden = w * e1s;
+            num += dnum; den += dden;
+            if (dden < 1e-16 * den) break;
+        }
+        return num / den;
+    }
+
+    // Mean kinetic energy [eV] of the electron captured in a radiative recombination into level l at electron
+    // temperature T [K], with the stimulated recombination of the field T_RAD (as the radiative_recombination table):
+    //     rate ~ sum_{k>=0} E1(a_k x0),  energy ~ sum_{k>=0} [ (kT/a_k) e^{-a_k x0} - I_l E1(a_k x0) ],
+    //     a_k = 1 + k T/T_rad,  x0 = I_l / kT.  This is the energy the electrons lose (the photon also carries I_l,
+    //     which was taken from them at ionisation).
+    inline double recombination_energy_eV(int l, double T, double T_rad = T_RAD)
+    {
+        const double kT = K_B * T / EV, I = E_ION_EV[l], x0 = I / kT, xr = I / (K_B * T_rad / EV);
+        double num = 0.0, den = 0.0;
+        for (int k = 0; k < 100000; ++k) {
+            const double a = 1.0 + k * T / T_rad;
+            const double w = std::exp(-k * xr);          // e^{-(a_k - 1) x0}, relative to the k = 0 factor e^{-x0}
+            const double e1s = e1_scaled(a * x0);
+            const double dnum = w * (kT / a - I * e1s), dden = w * e1s;
+            num += dnum; den += dden;
+            if (dden < 1e-16 * den) break;
+        }
+        return num / den;
     }
 
     // Saha-Boltzmann (LTE) populations at T [K], n_e [m^-3], as fractions of all hydrogen (bound + ion)

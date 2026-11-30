@@ -75,6 +75,23 @@ namespace TWOFLUID
         }, LAMBDA(T_dataType &a, const T_dataType &b) { a = std::max(a, b); }, T_dataType(0.0),
            Range(1, nx), Range(1, ny), Range(1, nz));
         ps.nlevel_norm_maxdefect = std::max(ps.nlevel_norm_maxdefect, static_cast<T_dataType>(defect));
+
+        // Ghost cells of the populations: from the boundary conditions (and halo exchange) of the work arrays,
+        // so that they mirror the interior like the fluid variables. Stale ghost populations would give ghost
+        // cells a different Gamma_ion from the cells they mirror (an inconsistent exchange at the boundary).
+        for (int l = 1; l <= 5; ++l) {
+            auto f = ps.level_f[l];
+            pw::applyKernel(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
+                f(ix, iy, iz) = pops(ix, iy, iz, l);
+            }, Range(1, nx), Range(1, ny), Range(1, nz));
+            pw::fence();
+            reg.applyBoundaryConditions("PIPLevels/f" + std::to_string(l));
+            pw::fence();
+            pw::applyKernel(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
+                pops(ix, iy, iz, l) = f(ix, iy, iz);
+            }, Range(-1, nx + 2), Range(-1, ny + 2), Range(-1, nz + 2));
+            pw::fence();
+        }
     }
 
     template<typename T_EOS>

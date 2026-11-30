@@ -166,6 +166,33 @@ int main(int argc, char **argv)
                 std::printf("%9.0f %9.1e %5s %11.4e %11.2e %s\n", T, nH, rad ? "on" : "off", p[ION], e, ok ? "" : "FAIL");
             }
 
+    std::printf("\n6. energy helpers: e^x E1(x) against std::expint; mean photoionisation excess (T_rad = 5777 K)\n"
+                "   against PIP's fixed values; mean recombination electron energy\n");
+    {
+        double worst = 0.0;
+        for (double x : {1e-4, 0.1, 0.5, 0.999, 1.0, 2.0, 10.0, 50.0, 300.0}) {
+            // std::expint loses accuracy for large x (it returns 1/x at x = 300): asymptotic series there
+            const double ref = x < 100.0 ? -std::expint(-x) * std::exp(x)
+                                        : (1.0 - 1.0/x + 2.0/(x*x) - 6.0/(x*x*x) + 24.0/(x*x*x*x) - 120.0/(x*x*x*x*x)) / x;
+            worst = std::fmax(worst, std::fabs(e1_scaled(x) / ref - 1.0));
+        }
+        const bool ok = worst < 1e-9;   // the reference series is truncated at 120/x^5
+        fails += !ok;
+        std::printf("   e1_scaled: max rel. error %.2e %s\n", worst, ok ? "" : "FAIL");
+        const double pip[6] = {0, 14.08 - 13.6, 3.84 - 3.4, 1.91 - 1.51, 1.20 - 0.85, 0.85 - 0.54};
+        std::printf("   level  excess [eV]  PIP [eV]   recombination KE [eV] at 5e3, 1e4, 2e4, 1e5 K (kT = 0.43, 0.86, 1.72, 8.6)\n");
+        for (int l = 1; l <= N_BOUND; ++l)
+            std::printf("   %5d  %10.4f  %8.2f   %8.4f %8.4f %8.4f %8.4f\n", l, photoionisation_excess_eV(l), pip[l],
+                        recombination_energy_eV(l, 5e3), recombination_energy_eV(l, 1e4), recombination_energy_eV(l, 2e4),
+                        recombination_energy_eV(l, 1e5));
+        // cold limit: KE -> kT (1 - 1/x0 ...) ; check it is between 0 and kT at 1e4 K
+        const double kT = K_B * 1e4 / EV;
+        bool okk = true;
+        for (int l = 1; l <= N_BOUND; ++l) okk = okk && recombination_energy_eV(l, 1e4) > 0.0 && recombination_energy_eV(l, 1e4) < kT;
+        fails += !okk;
+        std::printf("   0 < KE < kT at 1e4 K: %s\n", okk ? "yes" : "NO (FAIL)");
+    }
+
     std::printf("\n%s (%d failures)\n", fails ? "FAILED" : "ALL PASSED", fails);
     return fails != 0;
 }

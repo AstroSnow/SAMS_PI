@@ -144,10 +144,13 @@ namespace examples
                 plasma_source.collisions = sh21.coupling;
                 plasma_source.ion_rec_empirical = sh21.coupling && sh21.ionisation_recombination && !sh21.nlevel;
                 plasma_source.ion_rec_nlevel = sh21.coupling && sh21.ionisation_recombination && sh21.nlevel;
-                plasma_source.ionisation_potential = plasma_source.ion_rec_empirical && sh21.ionisation_potential;
+                // n-level: the energy exchange of the level transitions (collisional, and photo terms with radiation)
+                plasma_source.ionisation_potential = (plasma_source.ion_rec_empirical || plasma_source.ion_rec_nlevel) && sh21.ionisation_potential;
                 plasma_source.n0 = sh21.n0;
                 plasma_source.nlevel_subcycle = sh21.nlevel_subcycle;
                 plasma_source.nlevel_test_advection = sh21.nlevel_test_advection;
+                plasma_source.nlevel_balance_heating = sh21.nlevel_balance_heating;
+                plasma_source.nlevel_radiation = sh21.nlevel_radiation;
                 plasma_source_ptr = &plasma_source;
                 // Mirror parity of B_y for the symmetry check: odd across the sheet, even for a uniform field
                 plasma_source.symmetry_by_odd = (problem == "snow_hillier_2021");
