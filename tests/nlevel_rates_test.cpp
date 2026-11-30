@@ -150,6 +150,22 @@ int main(int argc, char **argv)
         std::printf("time unit t0 = tau_IR/Gamma_rec,ref = %.4e s (tau_IR = %g)\n", tau / grec, tau);
     }
 
+    std::printf("\n5. equilibrium for a given total density n_H: x_ion such that x = x_eq(T, n_e = x n_H)\n");
+    std::printf("%9s %9s %5s %11s %11s\n", "T [K]", "n_H[m-3]", "rad", "x_ion", "|x_eq/x-1|");
+    for (bool rad : {false, true})
+        for (double T : {5000.0, 1.0e4, 2.0e4})
+            for (double nH : {1.0e16, 1.0e20, 1.0e24}) {
+                double p[N_STATES], q[N_STATES];
+                equilibrium_at_nH(t, T, nH, rad, p);
+                equilibrium_at_ne(t, T, p[ION]*nH, rad, q);
+                double sum = 0.0;
+                for (int l = 1; l <= ION; ++l) sum += p[l];
+                const double e = std::fabs(q[ION]/p[ION] - 1.0);
+                const bool ok = e < 1e-8 && std::fabs(sum - 1.0) < 1e-12;
+                fails += !ok;
+                std::printf("%9.0f %9.1e %5s %11.4e %11.2e %s\n", T, nH, rad ? "on" : "off", p[ION], e, ok ? "" : "FAIL");
+            }
+
     std::printf("\n%s (%d failures)\n", fails ? "FAILED" : "ALL PASSED", fails);
     return fails != 0;
 }

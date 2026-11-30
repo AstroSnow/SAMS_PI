@@ -142,9 +142,11 @@ namespace examples
                 plasma_source.rho_ref = sh21.rho_t;
                 plasma_source.P_ref = 0.5 * sh21.beta * sh21.B0 * sh21.B0;
                 plasma_source.collisions = sh21.coupling;
-                plasma_source.ion_rec_empirical = sh21.coupling && sh21.ionisation_recombination;
-                plasma_source.ion_rec_nlevel = false;
-                plasma_source.ionisation_potential = sh21.coupling && sh21.ionisation_recombination && sh21.ionisation_potential;
+                plasma_source.ion_rec_empirical = sh21.coupling && sh21.ionisation_recombination && !sh21.nlevel;
+                plasma_source.ion_rec_nlevel = sh21.coupling && sh21.ionisation_recombination && sh21.nlevel;
+                plasma_source.ionisation_potential = plasma_source.ion_rec_empirical && sh21.ionisation_potential;
+                plasma_source.n0 = sh21.n0;
+                plasma_source_ptr = &plasma_source;
                 // Mirror parity of B_y for the symmetry check: odd across the sheet, even for a uniform field
                 plasma_source.symmetry_by_odd = (problem == "snow_hillier_2021");
                 if (!sh21.shock_viscosity) {
@@ -162,12 +164,14 @@ namespace examples
                 }
 
                 printf("Snow & Hillier (2021) slow-mode shock: setting T0 = %g K, t_ir = %g, alpha0 = %g,\n"
-                       "  rho_ref = %g, P_ref = %g, collisions %s, empirical rates %s, n-level rates off, %s model\n",
+                       "  rho_ref = %g, P_ref = %g, collisions %s, empirical rates %s, n-level rates %s (n0 = %g cm^-3), %s model\n",
                        static_cast<double>(plasma_source.T0), static_cast<double>(plasma_source.t_ir),
                        static_cast<double>(plasma_source.alpha0), static_cast<double>(plasma_source.rho_ref),
                        static_cast<double>(plasma_source.P_ref),
                        sh21.coupling ? "on" : "OFF", plasma_source.ion_rec_empirical ? "on" : "OFF",
-                       !plasma_source.ion_rec_empirical ? "collisions-only" : plasma_source.ionisation_potential ? "IRIP" : "IR");
+                       plasma_source.ion_rec_nlevel ? "on" : "off", static_cast<double>(plasma_source.n0),
+                       plasma_source.ion_rec_nlevel ? "n-level IR" : !plasma_source.ion_rec_empirical ? "collisions-only"
+                                                    : plasma_source.ionisation_potential ? "IRIP" : "IR");
             }
         }
 
@@ -455,9 +459,9 @@ namespace examples
                 varRegistry.fillPPArray("LARENF/rho", rho_n);
                 varRegistry.fillPPArray("LARENF/energy", energy_neutral);
 
-                // Equilibrium composition at T0, from the same formula setNormalisation() uses
+                // Equilibrium composition at T0 (and n0 for the n-level model), from the same routine setNormalisation() uses
                 SAMS::T_dataType xi_n;
-                TWOFLUID::PIP<T_EOS>::get_equilibrium_ion_fraction(sh21.T0, xi_n);
+                TWOFLUID::PIP<T_EOS>::get_equilibrium(*plasma_source_ptr, sh21.T0, sh21.n0, xi_n);
                 const SAMS::T_dataType xi_i = 1.0 - xi_n;
                 const SAMS::T_dataType P_t = 0.5 * sh21.beta * sh21.B0 * sh21.B0;   // eqs. 83-84
                 const SAMS::T_dataType P_p = 2.0*xi_i/(xi_n + 2.0*xi_i) * P_t;

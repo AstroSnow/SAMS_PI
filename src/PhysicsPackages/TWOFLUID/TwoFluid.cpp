@@ -1095,6 +1095,65 @@ void PIP<T_EOS>::get_equilibrium_ion_fraction(SAMS::T_dataType  T0,SAMS::T_dataT
     SAMS::T_dataType  ioneq=(2.6e-19/std::sqrt(Te_0))/(2.91e-14/(0.232+13.6/Te_0)*std::pow(13.6/Te_0,0.39)*std::exp(-13.6/Te_0));
     xi_n=ioneq/(ioneq+1.0);
   }
+
+template<typename T_EOS>
+void PIP<T_EOS>::get_equilibrium(const data_two_fluid_source &ps, SAMS::T_dataType T, SAMS::T_dataType n_e,
+                                 SAMS::T_dataType &xi_n, SAMS::T_dataType *pop) {
+    if (ps.ion_rec_nlevel) {
+        double p[nlevel::N_STATES];
+        nlevel::equilibrium_at_ne(ps, T, n_e*1.0e6, ps.nlevel_radiation, p);
+        xi_n = 1.0 - p[nlevel::ION];
+        if (pop) for (int l = 0; l < nlevel::N_STATES; ++l) pop[l] = p[l];
+    } else {
+        get_equilibrium_ion_fraction(T, xi_n);
+        if (pop) { for (int l = 0; l < nlevel::N_STATES; ++l) pop[l] = 0.0; pop[1] = xi_n; pop[nlevel::ION] = 1.0 - xi_n; }
+    }
+}
+
+template<typename T_EOS>
+void PIP<T_EOS>::get_equilibrium_total_density(const data_two_fluid_source &ps, SAMS::T_dataType T, SAMS::T_dataType n_H,
+                                               SAMS::T_dataType &xi_n, SAMS::T_dataType *pop) {
+    if (ps.ion_rec_nlevel) {
+        double p[nlevel::N_STATES];
+        nlevel::equilibrium_at_nH(ps, T, n_H*1.0e6, ps.nlevel_radiation, p);
+        xi_n = 1.0 - p[nlevel::ION];
+        if (pop) for (int l = 0; l < nlevel::N_STATES; ++l) pop[l] = p[l];
+    } else {
+        get_equilibrium(ps, T, n_H, xi_n, pop);
+    }
+}
+
+template<typename T_EOS>
+void PIP<T_EOS>::initialise_level_populations(LARE::LARE3DST<T_EOS>::simulationData &data,
+                                              LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral,
+                                              data_two_fluid_source &ps) {
+    using Range = portableWrapper::Range;
+    auto sumOp = LAMBDA(SAMS::T_dataType &a, const SAMS::T_dataType &b) { a += b; };
+    const SAMS::T_dataType set = portableWrapper::applyReduction(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
+        SAMS::T_dataType s = 0.0;
+        for (int l = 1; l <= nlevel::ION; ++l) s += std::abs(ps.level_populations(ix,iy,iz,l));
+        return s;
+    }, sumOp, SAMS::T_dataType(0.0), Range(1, data.nx), Range(1, data.ny), Range(1, data.nz));
+    // (per rank: the initial conditions set every rank the same way)
+    if (set > 0.0) { printf("n-level model: level populations set by the initial conditions\n"); return; }
+    // T[K] and n_e as in ion_rec_rates_nlevel
+    const double T0 = ps.T0, T_norm = ps.T_norm;
+    const double n0_m3 = ps.n0*1.0e6/(ps.xi_p0*ps.rho_ref);
+    const bool radiation = ps.nlevel_radiation;
+    portableWrapper::applyKernel(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
+        const double T_K = T0*0.5*data.gas_gamma*data.energy_ion(ix,iy,iz)*(data.gas_gamma-1.0)/T_norm;
+        double p[nlevel::N_STATES];
+        nlevel::equilibrium_at_ne(ps, T_K, data.rho(ix,iy,iz)*n0_m3, radiation, p);
+        double nb = 0.0;
+        for (int l = 1; l <= nlevel::N_BOUND; ++l) nb += p[l];
+        const double rho_t = data.rho(ix,iy,iz) + dataNeutral.rho(ix,iy,iz);
+        const double fn = dataNeutral.rho(ix,iy,iz)/rho_t;
+        for (int l = 1; l <= nlevel::N_BOUND; ++l) ps.level_populations(ix,iy,iz,l) = fn*p[l]/nb;
+        ps.level_populations(ix,iy,iz,nlevel::ION) = data.rho(ix,iy,iz)/rho_t;
+    }, Range(-1,data.nx+1), Range(-1,data.ny+1), Range(-1,data.nz+1));
+    portableWrapper::fence();
+    printf("n-level model: level populations initialised from the local equilibrium excitation\n");
+}
   
 ////////////////////////////////////////////////////////////////////////////////////////
 static LARE::T_indexType find_logT_bracket(
@@ -2222,8 +2281,9 @@ void PIP<T_EOS>::setNormalisation(typename LARE::LARE3DST<T_EOS>::simulationData
     using Range = portableWrapper::Range;
     const SAMS::T_dataType g = data.gas_gamma;
 
-    // Equilibrium ionisation at T0 from the empirical rates (Voronov 1997, Smirnov 2003)
-    get_equilibrium_ion_fraction(ps.T0, ps.xi_n0);
+    // Equilibrium ionisation at T0 (and, for the n-level model, the reference electron density n0):
+    // empirical rates (Voronov 1997, Smirnov 2003) or the n-level statistical equilibrium
+    get_equilibrium(ps, ps.T0, ps.n0, ps.xi_n0);
     ps.xi_p0 = 1.0 - ps.xi_n0;
     ps.T_norm = g*ps.P_ref/((ps.xi_n0 + 2.0*ps.xi_p0)*ps.rho_ref);
     ps.phi_hat = 13.6*ps.T_norm/(g*ps.kb_ev*ps.T0);

@@ -150,6 +150,31 @@ namespace nlevel
         pop[0] = 0.0;
         for (int i = 0; i < n; ++i) pop[i + 1] = A[i][i] != 0.0 ? A[i][n] / A[i][i] : 0.0;
     }
+
+    // Statistical (ionisation and excitation) equilibrium at T [K] and electron density n_e [m^-3]: the steady
+    // state of the rate matrix, as fractions of all hydrogen (pop[1..5] bound levels, pop[ION] the ion fraction)
+    template<typename T_ps>
+    inline void equilibrium_at_ne(const T_ps &ps, double T, double n_e, bool radiation, double pop[N_STATES])
+    {
+        double R[N_STATES][N_STATES];
+        rate_matrix(ps, T, n_e, radiation, R);
+        steady_state(R, pop);
+    }
+
+    // The same equilibrium for a given total hydrogen density n_H [m^-3] (bound + ion), with n_e = x n_H
+    // self-consistent: bisection in log x on f(x) = x_eq(T, x n_H) - x, which is positive as x -> 0 (every
+    // rate into the ion is ~n_e, every rate out ~n_e^2 or n_e) and negative at x = 1
+    template<typename T_ps>
+    inline void equilibrium_at_nH(const T_ps &ps, double T, double n_H, bool radiation, double pop[N_STATES])
+    {
+        double lo = -40.0, hi = 0.0;   // log10 x
+        for (int it = 0; it < 200 && hi - lo > 1e-14; ++it) {
+            const double mid = 0.5*(lo + hi);
+            equilibrium_at_ne(ps, T, n_H*std::pow(10.0, mid), radiation, pop);
+            if (pop[ION] > std::pow(10.0, mid)) lo = mid; else hi = mid;
+        }
+        equilibrium_at_ne(ps, T, n_H*std::pow(10.0, 0.5*(lo + hi)), radiation, pop);
+    }
 } // namespace nlevel
 } // namespace TWOFLUID
 

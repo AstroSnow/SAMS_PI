@@ -77,6 +77,11 @@ namespace examples
             // alpha_c = alpha0 sqrt((T_p + T_n)/2T0)); no ionisation, recombination or ionisation potential.
             // The ionisation fraction stays at its initial (equilibrium at T0) value. PIP: flag_IR = 0.
             bool ionisation_recombination = false;
+            // with ionisation_recombination: the n-level hydrogen model (rate tables, USE_NETCDF build) instead
+            // of the empirical rates. The initial state is then the n-level equilibrium at T0 and the reference
+            // electron density n0, and there is no ionisation potential (not yet in the n-level model).
+            bool nlevel = false;
+            SAMS::T_dataType n0 = 1.0e16;    // reference electron number density [cm^-3] (rates only)
             // Half domain x in [0, x_half] with a symmetry plane at x = 0 (the current sheet), as in PIP's
             // original shock_tube_ion set-up (flag_bnd(1) = 3). The mirror symmetry is then exact by
             // construction. nx is halved so the cell size stays 2 x_half / sh21.nx; use the same cells in
@@ -162,6 +167,8 @@ namespace examples
         void queryOutput(bool &shouldOutput, LARE::LARE3DST<T_EOS>::simulationData &data,LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral, SAMS::timeState &tData);
         // Time of the next snapshot (negative: not set yet, first snapshot at dt_snapshots). Saved in restart files.
         double nextOutputTime = -1.0;
+        // the PIP source data (set in controlVariables), for PIP::get_equilibrium in initialConditions
+        const TWOFLUID::data_two_fluid_source *plasma_source_ptr = nullptr;
         void saveCheckpoint(SAMS::checkpointState &cs){ cs.setReal("TwoFluidTest/nextOutputTime", nextOutputTime); }
         void loadCheckpoint(const SAMS::checkpointState &cs){ nextOutputTime = cs.getReal("TwoFluidTest/nextOutputTime"); }
 

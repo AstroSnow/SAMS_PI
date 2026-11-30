@@ -402,12 +402,24 @@ namespace TWOFLUID
 
             // Size the "species" axis of the n-level arrays. Runs in setDomain, after the problem's
             // controlVariables (so ion_rec_nlevel is known) and before getVariables. With ion_rec_nlevel the
-            // rate functions use levels 0..nLevels (nLevels = 6, TwoFluid.cpp), i.e. 7 entries; otherwise one
+            // axis has 7 entries with indices 1..7 (the arrays are 1-based); the model uses 1..5 for the bound
+            // levels and 6 for the ion (nlevel_rates.h), 7 is unused; otherwise one
             // entry, so the always-registered level arrays cost about one grid-sized array each.
+            // The n-level rate tables are read here too, so that the problem's initialConditions can use
+            // get_equilibrium (initialize runs before controlVariables, so ion_rec_nlevel is not known there).
             void setDomain(SAMS::harness &harness, data_two_fluid_source &plasma_source)
             {
                 harness.axisRegistry.setDomainValues("species", plasma_source.ion_rec_nlevel ? 7 : 1,
                                                      [](COUNT_TYPE i){ return i; });
+                if (plasma_source.ion_rec_nlevel && plasma_source.grid_logT.data() == nullptr) {
+                    two_fluid_read_rates(plasma_source);
+                    if (plasma_source.grid_logT.data() == nullptr) {
+                        printf("PIP: ion_rec_nlevel needs the rate tables (%s, a build with USE_NETCDF=ON); stopping\n",
+                               plasma_source.data_path.c_str());
+                        std::abort();
+                    }
+                    two_fluid_test_rates(plasma_source);
+                }
             }
             
             void initialiseSource(LARE::LARE3DST<T_EOS>::simulationData &data,LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral, data_two_fluid_source &plasma_source){
@@ -416,14 +428,8 @@ namespace TWOFLUID
                 printf("Getting IC for two_fluid rates \n");
                 get_ac(data,dataNeutral,plasma_source);
                 if (plasma_source.ion_rec_nlevel) {
-                    two_fluid_read_rates(plasma_source);
-                    if (plasma_source.grid_logT.data() == nullptr) {
-                        printf("PIP: ion_rec_nlevel needs the rate tables (%s, a build with USE_NETCDF=ON); stopping\n",
-                               plasma_source.data_path.c_str());
-                        std::abort();
-                    }
-                    two_fluid_test_rates(plasma_source);
                     set_reference_recombination(data,plasma_source);
+                    initialise_level_populations(data,dataNeutral,plasma_source);
                 }
                 if (plasma_source.ion_rec_empirical) {
                     // A_heat = phi_I at t = 0 (eq. 18): the rates (and hence ion_loss) must exist first
@@ -596,6 +602,24 @@ namespace TWOFLUID
             // Equilibrium neutral fraction at temperature T0 [K] from the empirical rates (eq. A.5).
             // Static so that initial conditions can build an equilibrium state with the same formula.
             static void get_equilibrium_ion_fraction(T_dataType T0,T_dataType &xi_n);
+
+            // Ionisation equilibrium of the model selected in ps, for use in initial conditions (and by
+            // setNormalisation for the reference state). T [K], n_e: electron number density in the units of
+            // ps.n0 (cm^-3). With ps.ion_rec_nlevel: the statistical equilibrium of the n-level model (tables
+            // read in PIP::setDomain, i.e. before initialConditions), and pop[0..6], if given, receives the
+            // level populations as fractions of all hydrogen (pop[1..5] bound levels, pop[6] = 1 - xi_n).
+            // Otherwise the empirical equilibrium, which does not depend on n_e (pop[1] = xi_n, pop[6] = 1 - xi_n).
+            static void get_equilibrium(const data_two_fluid_source &ps, T_dataType T, T_dataType n_e,
+                                        T_dataType &xi_n, T_dataType *pop = nullptr);
+            // The same for a given total hydrogen number density n_H (bound + ion, cm^-3), with n_e = (1 - xi_n) n_H.
+            static void get_equilibrium_total_density(const data_two_fluid_source &ps, T_dataType T, T_dataType n_H,
+                                                      T_dataType &xi_n, T_dataType *pop = nullptr);
+            // n-level: level_populations of each cell from the local equilibrium excitation (bound levels in the
+            // ratios of the equilibrium at the cell's T and n_e) and the cell's actual ion fraction. Only when the
+            // initial conditions have not set them (all zero).
+            void initialise_level_populations(LARE::LARE3DST<T_EOS>::simulationData &data,
+                                              LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral,
+                                              data_two_fluid_source &ps);
             
             template<typename T_writer>
             void writeOutputMeshes(writer<T_writer> &writer, LARE::LARE3DST<T_EOS>::simulationData &data);
