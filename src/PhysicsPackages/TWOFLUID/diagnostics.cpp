@@ -82,6 +82,9 @@ namespace TWOFLUID
         writer.template registerData<LARE::T_dataType>("gm_ion", "MeshCC_source");
         writer.template registerData<LARE::T_dataType>("gm_rec", "MeshCC_source");
         writer.template registerData<LARE::T_dataType>("ion_loss", "MeshCC_source");
+        if (data.ion_rec_nlevel)   // n-level: fraction of the neutral hydrogen in each bound level
+            for (int l = 1; l <= 5; ++l)
+                writer.template registerData<LARE::T_dataType>(("level_" + std::to_string(l)).c_str(), "MeshCC_source");
     }
 
     template<typename T_EOS>
@@ -132,6 +135,20 @@ namespace TWOFLUID
         
         getHostVersion(lare.nx, lare.ny, lare.nz, manager, data.ion_loss, host);
         writer.writeData("ion_loss", host.data());
+
+        if (data.ion_rec_nlevel) {
+            // through the level remap's work arrays (refilled from level_populations at the next remap)
+            auto pops = data.level_populations;
+            for (int l = 1; l <= 5; ++l) {
+                auto f = data.level_f[l];
+                pw::applyKernel(LAMBDA(LARE::T_indexType ix, LARE::T_indexType iy, LARE::T_indexType iz) {
+                    f(ix, iy, iz) = pops(ix, iy, iz, l);
+                }, pw::Range(1, lare.nx), pw::Range(1, lare.ny), pw::Range(1, lare.nz));
+                pw::fence();
+                getHostVersion(lare.nx, lare.ny, lare.nz, manager, data.level_f[l], host);
+                writer.writeData(("level_" + std::to_string(l)).c_str(), host.data());
+            }
+        }
         
         //This doesnt seem to work yet so ignoring for now
         //std::string t0 = std::to_string(data.T0);

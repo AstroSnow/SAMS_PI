@@ -81,6 +81,8 @@ namespace examples
             // of the empirical rates. The initial state is then the n-level equilibrium at T0 and the reference
             // electron density n0, and there is no ionisation potential (not yet in the n-level model).
             bool nlevel = false;
+            bool nlevel_subcycle = true;       // false: one explicit step per source step (time step limited)
+            bool nlevel_test_advection = false;// test: populations only advected, no ionisation/recombination
             SAMS::T_dataType n0 = 1.0e16;    // reference electron number density [cm^-3] (rates only)
             // Half domain x in [0, x_half] with a symmetry plane at x = 0 (the current sheet), as in PIP's
             // original shock_tube_ion set-up (flag_bnd(1) = 3). The mirror symmetry is then exact by

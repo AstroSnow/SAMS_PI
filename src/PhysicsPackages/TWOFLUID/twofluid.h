@@ -75,6 +75,33 @@ namespace TWOFLUID
         SAMS::T_dataType ref_rec; //Reference recombination rate [s^-1 for the n-level model]
         SAMS::T_dataType t_unit = 1.0; // n-level model: simulation time unit in s (t_ir/ref_rec)
         bool nlevel_radiation = true;  // n-level model: include the radiative rates (T_rad field of the tables)
+        // n-level level populations. level_populations(.,l) for l = 1..5 is the fraction of the NEUTRAL hydrogen
+        // in bound level l (sum 1), a specific quantity carried with the neutral mass; l = 6 holds the ion
+        // fraction rho_p/(rho_p + rho_n) for reference (the plasma density is the authority for it).
+        // Update in each source step (6-state system: 5 bound levels and the ion, rates frozen over the step):
+        //   implicit = true            : in the PETSc implicit solve with the fluids
+        //   nlevel_subcycle = false    : one explicit Euler step; the two-fluid time step is limited by the
+        //                                fastest population rate (can be very small)
+        //   nlevel_subcycle = true     : explicit Euler sub-steps in each cell, h <= nlevel_subcycle_cfl / rate,
+        //                                at most nlevel_max_subcycles (then the step is taken with that many)
+        // In every case Gamma_ion of the fluids for the step is set so that the plasma mass change equals that
+        // of the populations: Gamma_ion = (dN_ion/dt + Gamma_rec rho_p)/rho_n.
+        bool nlevel_subcycle = true;
+        // test of the level remap only: no ionisation/recombination exchange and no population update, so the
+        // fractions are only carried with the neutrals (uniform fractions must stay uniform to round-off)
+        bool nlevel_test_advection = false;
+        SAMS::T_dataType nlevel_subcycle_cfl = 0.5;
+        int nlevel_max_subcycles = 100000;
+        SAMS::T_dataType nlevel_advance_dt = 0.0;   // internal: > 0 while a source application advances the populations
+        double nlevel_subcycles_max = 0.0;           // most sub-steps used in a cell so far (diagnostic)
+        bool nlevel_cap_warned = false;
+        // Remap of the populations (levelRemap.cpp): check that the remapped neutral density of the level remap
+        // equals that of LARE3DNF (to round-off; warns above 1e-10), and record the largest difference
+        bool nlevel_remap_check = true;
+        SAMS::T_dataType nlevel_remap_maxdiff = 0.0;   // largest |rho_n(level remap)/rho_n(LARE) - 1| so far
+        SAMS::T_dataType nlevel_norm_maxdefect = 0.0;  // largest |sum of the remapped fractions - 1| so far
+        LARE::volumeArray level_rho_n, level_dm;       // level remap work arrays (registered, with boundary conditions)
+        LARE::volumeArray level_f[6];                  // [1..5] neutral level fractions during the remap
         
         LARE::volumeArray4D level_populations; //4D array of level populations per cell
         LARE::volumeArray5D level_rates; //5D array of all the rates per cell
@@ -241,7 +268,10 @@ namespace TWOFLUID
 	        data_two_fluid_source *plasma_source = nullptr;
 	    };
 
-	    static constexpr int petsc_stride = 10;
+	    // unknowns per cell in the implicit solve: 10 fluid components, plus the 5 bound-level densities
+	    // N_l = rho_n f_l of the n-level model (components 10..14); set in ensureStiffSolver
+	    static constexpr int petsc_nfluid = 10;
+	    int petsc_stride = petsc_nfluid;
 
 	    // Set in getVariables. Used to re-apply the boundary conditions of the fields the two-fluid
 	    // sources change, so ghost cells always match the interior they mirror.
@@ -420,6 +450,22 @@ namespace TWOFLUID
                     }
                     two_fluid_test_rates(plasma_source);
                 }
+                if (plasma_source.ion_rec_nlevel) {
+                    // work arrays of the level remap, registered here (only for the n-level model) so that the
+                    // problem can attach boundary conditions; same layout as LARENF/rho and LARENF/dm
+                    auto &varRegistry = harness.variableRegistry;
+                    const int ghosts = 2;
+                    for (const auto &name : levelRemapVariables()) {
+                        if (name == "PIPLevels/dm")
+                            varRegistry.registerVariable<T_dataType>(name, pw::arrayTags::accelerated,
+                                SAMS::dimension("X", ghosts, SAMS::staggerType::CENTRED),
+                                SAMS::dimension("Y", ghosts, SAMS::staggerType::CENTRED),
+                                SAMS::dimension("Z", ghosts, SAMS::staggerType::CENTRED));
+                        else
+                            varRegistry.registerVariable<T_dataType>(name, pw::arrayTags::accelerated,
+                                SAMS::dimension("X", ghosts), SAMS::dimension("Y", ghosts), SAMS::dimension("Z", ghosts));
+                    }
+                }
             }
             
             void initialiseSource(LARE::LARE3DST<T_EOS>::simulationData &data,LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral, data_two_fluid_source &plasma_source){
@@ -444,6 +490,13 @@ namespace TWOFLUID
             void getVariables(data_two_fluid_source &plasma_source,oldData &oldData, SAMS::harness &harness){
                 harness_ptr = &harness; // for refreshSourceGhosts()
                 allocate(plasma_source, harness);
+                if (plasma_source.ion_rec_nlevel) {
+                    auto &varRegistry = harness.variableRegistry;
+                    varRegistry.fillPPArray("PIPLevels/rho_n", plasma_source.level_rho_n);
+                    varRegistry.fillPPArray("PIPLevels/dm", plasma_source.level_dm);
+                    for (int l = 1; l <= 5; ++l)
+                        varRegistry.fillPPArray("PIPLevels/f" + std::to_string(l), plasma_source.level_f[l]);
+                }
             }
             void beforeStartOfTimestep(LARE::LARE3DST<T_EOS>::simulationData &data,LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral, data_two_fluid_source &plasma_source){
                 if (plasma_source.debug_twofluid_steps) {printf("beforeStartofTimestep start \n");}
@@ -472,7 +525,9 @@ namespace TWOFLUID
                     printf("Beginning subcycle, n, dt, dt_plasma, dt_sub %i, %.12e, %.12e, %.12e \n",n_substeps,timeData.dt, plasma_source.two_fluid_timestep,plasma_source.substep_dt);
                     for (int i = 0; i < n_substeps; i++) {
                         get_ac(data,dataNeutral,plasma_source);
+                        plasma_source.nlevel_advance_dt = plasma_source.substep_dt;   // n-level populations
                         get_two_fluid_source(data,dataNeutral,plasma_source);
+                        plasma_source.nlevel_advance_dt = 0.0;
                         apply_two_fluid_source(data,dataNeutral,plasma_source);
                     }
                 } else {
@@ -484,7 +539,9 @@ namespace TWOFLUID
                         // reused sources computed for the mass before that half-step (energy then not conserved
                         // where ionisation is fast). Collisions alone exchange no mass and keep the reuse.
                         get_ac(data,dataNeutral,plasma_source);
+                        plasma_source.nlevel_advance_dt = plasma_source.substep_dt;   // n-level populations
                         get_two_fluid_source(data,dataNeutral,plasma_source);
+                        plasma_source.nlevel_advance_dt = 0.0;
                     }
                     if (plasma_source.check_source_energy) sourceEnergyBefore(data, dataNeutral);
                     apply_two_fluid_source(data,dataNeutral,plasma_source);
@@ -504,10 +561,13 @@ namespace TWOFLUID
                 if (plasma_source.noise_check) { noiseCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after predictor"); }
             }
             void halfTimestep(LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral, data_two_fluid_source &plasma_source, SAMS::timeState &timeData){
+                // after the Lagrangian step of both fluids, before their remap
+                if (plasma_source.ion_rec_nlevel) level_remap(data, dataNeutral, plasma_source, timeData);
                 if (plasma_source.symmetry_check) { symmetryCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after corrector",false); }
                 if (plasma_source.noise_check) { noiseCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after corrector"); }
             }
             void endOfTimestep(LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral, data_two_fluid_source &plasma_source, SAMS::timeState &timeData){
+                if (plasma_source.ion_rec_nlevel && plasma_source.nlevel_remap_check) level_remap_check(data, dataNeutral, plasma_source, timeData);
                 if (plasma_source.symmetry_check) { symmetryCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after remap",false); }
                 if (plasma_source.noise_check) { noiseCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after remap"); }
             }
@@ -524,14 +584,18 @@ namespace TWOFLUID
                     printf("Second subcycle, n, dt, dt_plasma, dt_sub %i, %.12e, %.12e, %.12e \n",n_substeps,timeData.dt, plasma_source.two_fluid_timestep,plasma_source.substep_dt);
                     for (int i = 0; i < n_substeps; i++) {
                         get_ac(data,dataNeutral,plasma_source);
+                        plasma_source.nlevel_advance_dt = plasma_source.substep_dt;   // n-level populations
                         get_two_fluid_source(data,dataNeutral,plasma_source);
+                        plasma_source.nlevel_advance_dt = 0.0;
                         apply_two_fluid_source(data,dataNeutral,plasma_source);
                     }
                 } else {
                     //Explicit time integration
                     plasma_source.substep_dt=0.5*data.dt;//0.5 from strang split.
                     get_ac(data,dataNeutral,plasma_source);
+                    plasma_source.nlevel_advance_dt = plasma_source.substep_dt;   // n-level populations
                     get_two_fluid_source(data,dataNeutral,plasma_source);
+                    plasma_source.nlevel_advance_dt = 0.0;
                     if (plasma_source.check_source_energy) sourceEnergyBefore(data, dataNeutral);
                     apply_two_fluid_source(data,dataNeutral,plasma_source);
                     if (plasma_source.check_source_energy) sourceEnergyAfter(data, dataNeutral, plasma_source, timeData);
@@ -620,6 +684,32 @@ namespace TWOFLUID
             void initialise_level_populations(LARE::LARE3DST<T_EOS>::simulationData &data,
                                               LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral,
                                               data_two_fluid_source &ps);
+            // n-level: advance the level populations over dt with the rates of the last ion_rec_rates_nlevel, and
+            // set gm_ion so that the fluids exchange the same mass (explicit or sub-cycled; see nlevel_subcycle)
+            void advance_level_populations(LARE::LARE3DST<T_EOS>::simulationData &data,
+                                           LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral,
+                                           data_two_fluid_source &ps, SAMS::T_dataType dt);
+            // n-level: advection of the neutral level fractions with the neutral mass flux (levelRemap.cpp). Runs
+            // after the Lagrangian step of LARE3DNF and before its remap, and repeats that remap (same passes,
+            // order and limiter) on its own copy of the neutral density, carrying the fractions as specific
+            // quantities. Separate from the LARE code.
+            void level_remap(LARE::LARE3DST<T_EOS>::simulationData &data,
+                             LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral,
+                             data_two_fluid_source &ps, const SAMS::timeState &ts);
+            void level_remap_pass(int dir, LARE::LARE3DST<T_EOS>::simulationData &data,
+                                  LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral,
+                                  data_two_fluid_source &ps, SAMS::T_dataType xpass, SAMS::T_dataType ypass,
+                                  SAMS::T_dataType zpass);
+            void level_remap_check(LARE::LARE3DST<T_EOS>::simulationData &data,
+                                   LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral, data_two_fluid_source &ps,
+                                   const SAMS::timeState &ts);
+        public:
+            // Names of the registered work variables of the level remap, which the problem must give the same
+            // boundary conditions as the neutral density (level_dm: as LARENF/dm, the x-face mass flux)
+            static std::vector<std::string> levelRemapVariables() {
+                return {"PIPLevels/rho_n", "PIPLevels/dm", "PIPLevels/f1", "PIPLevels/f2", "PIPLevels/f3",
+                        "PIPLevels/f4", "PIPLevels/f5"};
+            }
             
             template<typename T_writer>
             void writeOutputMeshes(writer<T_writer> &writer, LARE::LARE3DST<T_EOS>::simulationData &data);

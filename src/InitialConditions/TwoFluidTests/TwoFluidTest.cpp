@@ -41,7 +41,7 @@ namespace examples
             // (odd, face-centred in x). PIP's flag_bnd = 3 flips v_x, B_y and v_z instead of B_z: the two
             // differ only in the z components, which are identically zero in this problem.
             faceDim = -1;
-            if (varName == "LARE/dm" || varName == "LARENF/dm") { faceDim = 0; return -1.0; }
+            if (varName == "LARE/dm" || varName == "LARENF/dm" || varName == "PIPLevels/dm") { faceDim = 0; return -1.0; }
             for (const char *odd : {"vx", "LARE/vx1", "LARENF/vx", "LARENF/vx1", "by", "bz"}) {
                 if (varName == odd) return -1.0;
             }
@@ -146,6 +146,8 @@ namespace examples
                 plasma_source.ion_rec_nlevel = sh21.coupling && sh21.ionisation_recombination && sh21.nlevel;
                 plasma_source.ionisation_potential = plasma_source.ion_rec_empirical && sh21.ionisation_potential;
                 plasma_source.n0 = sh21.n0;
+                plasma_source.nlevel_subcycle = sh21.nlevel_subcycle;
+                plasma_source.nlevel_test_advection = sh21.nlevel_test_advection;
                 plasma_source_ptr = &plasma_source;
                 // Mirror parity of B_y for the symmetry check: odd across the sheet, even for a uniform field
                 plasma_source.symmetry_by_odd = (problem == "snow_hillier_2021");
@@ -221,6 +223,11 @@ namespace examples
             attachBoundaryConditions("LARENF/vy1", harness);
             attachBoundaryConditions("LARENF/vz1", harness);
             attachBoundaryConditions("LARENF/dm", harness);
+
+            // n-level: the work variables of the level remap take the neutral density's conditions
+            // (PIPLevels/dm: those of LARENF/dm)
+            if (plasma_source_ptr && plasma_source_ptr->ion_rec_nlevel)
+                for (const auto &name : TWOFLUID::PIP<T_EOS>::levelRemapVariables()) attachBoundaryConditions(name, harness);
         }
 
         /**

@@ -296,6 +296,13 @@ namespace TWOFLUID
         };
         if (plasma_source.ion_rec_nlevel) {
             ion_rec_rates_nlevel(data,dataNeutral, plasma_source);
+            // in a source application (not when the sources are only evaluated, e.g. for the time step):
+            // advance the level populations over the step and set Gamma_ion to the matching mass exchange
+            if (plasma_source.nlevel_test_advection) {
+                pw::assign(plasma_source.gm_ion, 0.0);
+                pw::assign(plasma_source.gm_rec, 0.0);
+            } else if (plasma_source.nlevel_advance_dt > 0.0)
+                advance_level_populations(data, dataNeutral, plasma_source, plasma_source.nlevel_advance_dt);
             get_ion_rec_source_terms(data,dataNeutral,plasma_source);
         };
 
@@ -650,6 +657,8 @@ namespace TWOFLUID
                 }
                 plasma_source.gm_rec(ix,iy,iz) = grec*t_unit;
                 plasma_source.gm_ion(ix,iy,iz) = gion*t_unit;
+                plasma_source.level_populations(ix,iy,iz,nlevel::ION) =
+                    data.rho(ix,iy,iz)/(data.rho(ix,iy,iz) + dataNeutral.rho(ix,iy,iz));
                 // energy exchange of the n-level model: not yet implemented
                 plasma_source.ion_loss(ix,iy,iz) = 0.0;
                 plasma_source.ion_heating(ix,iy,iz) = 0.0;
@@ -1086,7 +1095,22 @@ void PIP<T_EOS>::set_dt_collisional(LARE::LARE3DST<T_EOS>::simulationData &data,
         return std::max(mass_rate, energy_rate);
     }, maxOp, SAMS::T_dataType(0.0), Range(1, data.nx), Range(1, data.ny), Range(1, data.nz));
 
-    plasma_source.two_fluid_timestep = data.dt_multiplier / std::max({momentum_rate, cell_rate, SAMS::T_dataType(1.0e-30)});
+    // n-level populations advanced in one explicit step: the fastest population rate limits the step too
+    SAMS::T_dataType population_rate = 0.0;
+    if (plasma_source.ion_rec_nlevel && !plasma_source.nlevel_subcycle && !plasma_source.implicit) {
+        auto rates = plasma_source.level_rates;
+        population_rate = portableWrapper::applyReduction(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
+            SAMS::T_dataType rmax = 0.0;
+            for (int i = 1; i <= nlevel::ION; ++i) {
+                SAMS::T_dataType out = 0.0;
+                for (int j = 1; j <= nlevel::ION; ++j) if (j != i) out += rates(ix,iy,iz,i,j);
+                rmax = portableWrapper::max(rmax, out);
+            }
+            return rmax;
+        }, maxOp, SAMS::T_dataType(0.0), Range(1, data.nx), Range(1, data.ny), Range(1, data.nz));
+    }
+
+    plasma_source.two_fluid_timestep = data.dt_multiplier / std::max({momentum_rate, cell_rate, population_rate, SAMS::T_dataType(1.0e-30)});
 }
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 template<typename T_EOS> 
@@ -1147,12 +1171,73 @@ void PIP<T_EOS>::initialise_level_populations(LARE::LARE3DST<T_EOS>::simulationD
         double nb = 0.0;
         for (int l = 1; l <= nlevel::N_BOUND; ++l) nb += p[l];
         const double rho_t = data.rho(ix,iy,iz) + dataNeutral.rho(ix,iy,iz);
-        const double fn = dataNeutral.rho(ix,iy,iz)/rho_t;
-        for (int l = 1; l <= nlevel::N_BOUND; ++l) ps.level_populations(ix,iy,iz,l) = fn*p[l]/nb;
+        for (int l = 1; l <= nlevel::N_BOUND; ++l) ps.level_populations(ix,iy,iz,l) = p[l]/nb;   // of the neutrals
         ps.level_populations(ix,iy,iz,nlevel::ION) = data.rho(ix,iy,iz)/rho_t;
     }, Range(-1,data.nx+1), Range(-1,data.ny+1), Range(-1,data.nz+1));
     portableWrapper::fence();
     printf("n-level model: level populations initialised from the local equilibrium excitation\n");
+}
+
+/*
+* n-level: advance the populations of the 6-state system (bound levels 1..5 with N_l = rho_n f_l, the ion with
+* N_6 = rho_p; mass densities, as all levels have the hydrogen mass) over dt with the rates of the last
+* ion_rec_rates_nlevel (level_rates, simulation units, frozen over the step):
+*     dN_j/dt = sum_i N_i R_ij - N_j sum_k R_jk.
+* One explicit Euler step, or (nlevel_subcycle) n explicit sub-steps in each cell with h max_j(sum_k R_jk) <=
+* nlevel_subcycle_cfl. Explicit Euler with h R <= 1 keeps every N >= 0 and conserves sum N exactly.
+* The fluids then exchange the same plasma mass: Gamma_ion = (dN_6/dt + Gamma_rec rho_p)/rho_n (in a single
+* explicit step this is exactly sum_l f_l R_l6). The new fractions are f_l = N_l / sum_bound N.
+*/
+template<typename T_EOS>
+void PIP<T_EOS>::advance_level_populations(LARE::LARE3DST<T_EOS>::simulationData &data,
+                                           LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral,
+                                           data_two_fluid_source &ps, SAMS::T_dataType dt) {
+    using Range = portableWrapper::Range;
+    const bool subcycle = ps.nlevel_subcycle;
+    const double cfl = ps.nlevel_subcycle_cfl;
+    const int nmax = ps.nlevel_max_subcycles;
+    auto pops = ps.level_populations;
+    auto rates = ps.level_rates;
+    auto gm_ion = ps.gm_ion, gm_rec = ps.gm_rec;
+    auto rho_p = data.rho, rho_n = dataNeutral.rho;
+    constexpr int NS = nlevel::N_STATES, ION = nlevel::ION, NB = nlevel::N_BOUND;
+    auto maxOp = LAMBDA(SAMS::T_dataType &a, const SAMS::T_dataType &b) { a = portableWrapper::max(a, b); };
+    // returns the number of sub-steps used in the cell
+    const SAMS::T_dataType most = portableWrapper::applyReduction(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
+        double R[NS][NS], out[NS], N[NS];
+        for (int i = 1; i <= ION; ++i) {
+            out[i] = 0.0;
+            for (int j = 1; j <= ION; ++j) { R[i][j] = rates(ix,iy,iz,i,j); if (j != i) out[i] += R[i][j]; }
+        }
+        const double rn = rho_n(ix,iy,iz), rp = rho_p(ix,iy,iz);
+        for (int l = 1; l <= NB; ++l) N[l] = rn*pops(ix,iy,iz,l);
+        N[ION] = rp;
+        double rmax = 0.0;
+        for (int i = 1; i <= ION; ++i) rmax = std::max(rmax, out[i]);
+        long long n = 1;
+        if (subcycle) n = static_cast<long long>(std::max(1.0, std::min(std::ceil(dt*rmax/cfl), static_cast<double>(nmax))));
+        const double h = dt/static_cast<double>(n);
+        for (long long s = 0; s < n; ++s) {
+            double dN[NS];
+            for (int j = 1; j <= ION; ++j) {
+                double g = -N[j]*out[j];
+                for (int i = 1; i <= ION; ++i) if (i != j) g += N[i]*R[i][j];
+                dN[j] = g;
+            }
+            for (int j = 1; j <= ION; ++j) N[j] = std::max(N[j] + h*dN[j], 0.0);
+        }
+        double nb = 0.0;
+        for (int l = 1; l <= NB; ++l) nb += N[l];
+        if (nb > 0.0) for (int l = 1; l <= NB; ++l) pops(ix,iy,iz,l) = N[l]/nb;
+        if (rn > 0.0) gm_ion(ix,iy,iz) = std::max((N[ION] - rp)/dt + gm_rec(ix,iy,iz)*rp, 0.0)/rn;
+        return static_cast<SAMS::T_dataType>(n);
+    }, maxOp, SAMS::T_dataType(0.0), Range(-1, data.nx + 1), Range(-1, data.ny + 1), Range(-1, data.nz + 1));
+    ps.nlevel_subcycles_max = std::max(ps.nlevel_subcycles_max, static_cast<double>(most));
+    if (subcycle && most >= nmax && !ps.nlevel_cap_warned) {
+        ps.nlevel_cap_warned = true;
+        printf("WARNING: n-level populations: %d sub-steps were not enough in some cells (h R > cfl there); "
+               "raise nlevel_max_subcycles or use the implicit solver\n", nmax);
+    }
 }
   
 ////////////////////////////////////////////////////////////////////////////////////////
@@ -2541,6 +2626,12 @@ void PIP<T_EOS>::printConfiguration(typename LARE::LARE3DST<T_EOS>::simulationDa
     printf("  ion_rec_nlevel         : %s\n", onoff(ps.ion_rec_nlevel));
     if (ps.ion_rec_nlevel) {
         printf("  atomic rates file      : %s\n", ps.data_path.c_str());
+        printf("  n-level radiation      : %s\n", onoff(ps.nlevel_radiation));
+        printf("  n-level populations    : %s\n", ps.nlevel_test_advection ? "ADVECTION TEST (no ionisation/recombination, populations only remapped)"
+                                              : ps.implicit ? "in the implicit (PETSc) solve with the fluids"
+                                              : ps.nlevel_subcycle ? "explicit, sub-cycled in each cell" : "explicit, one step (time step limited)");
+        if (!ps.implicit && ps.nlevel_subcycle)
+            printf("  n-level sub-cycling    : h R <= %g, at most %d sub-steps\n", static_cast<double>(ps.nlevel_subcycle_cfl), ps.nlevel_max_subcycles);
     }
     printf("  T0 = %g K, n0 = %g, t_ir = %g\n",
            static_cast<double>(ps.T0), static_cast<double>(ps.n0), static_cast<double>(ps.t_ir));
@@ -2586,8 +2677,6 @@ void PIP<T_EOS>::printConfiguration(typename LARE::LARE3DST<T_EOS>::simulationDa
         warn("ion_rec_empirical and ion_rec_nlevel are both on; both sets of ionisation/recombination sources are computed.");
     if (ps.ionisation_potential && !ps.ion_rec_empirical)
         warn("ionisation_potential=true has no effect: it is only implemented for ion_rec_empirical.");
-    if (ps.implicit && ps.ion_rec_nlevel)
-        warn("implicit=true does not support ion_rec_nlevel; the run will abort at the first source solve.");
     if (ps.implicit && !ps.collisions)
         warn("implicit=true with collisions=false: the implicit solve is skipped entirely.");
     if (ps.implicit && ps.substepping)
@@ -2619,10 +2708,6 @@ void PIP<T_EOS>::ensureStiffSolver(typename LARE::LARE3DST<T_EOS>::simulationDat
     std::fprintf(stderr, "The implicit PETSc source solver currently only supports host (serial/OpenMP) builds. Set implicit=false.\n");
     std::abort();
 #endif
-    if (plasma_source.ion_rec_nlevel) {
-        std::fprintf(stderr, "The implicit PETSc source solver does not support ion_rec_nlevel (level populations are not part of the state vector). Use ion_rec_empirical.\n");
-        std::abort();
-    }
 
     const std::int64_t sx = data.nx + 2, sy = data.ny + 2, sz = data.nz + 2;
     const std::int64_t ncells = sx * sy * sz;
@@ -2638,6 +2723,7 @@ void PIP<T_EOS>::ensureStiffSolver(typename LARE::LARE3DST<T_EOS>::simulationDat
         }
     }
     const std::vector<int> positive = {0, 1, 8, 9}; // rho, rho_n, energy_ion, energy_n
+    petsc_stride = petsc_nfluid + (plasma_source.ion_rec_nlevel ? nlevel::N_BOUND : 0);
 
     this->u_buf.assign(static_cast<size_t>(ncells) * petsc_stride, 0.0);
     this->u_start_buf.assign(static_cast<size_t>(ncells) * petsc_stride, 0.0);
@@ -2852,7 +2938,8 @@ void PIP<T_EOS>::implicitSourceSolve(typename LARE::LARE3DST<T_EOS>::simulationD
     this->stiff_solver->setUser(&this->petsc_ctx);
  
     // ---- helpers to validate a packed state -------------------------------------------------
-    static const char *comp_name[10] = {"rho", "rho_n", "vx", "vy", "vz", "vx_n", "vy_n", "vz_n", "energy_ion", "energy_n"};
+    static const char *comp_name[15] = {"rho", "rho_n", "vx", "vy", "vz", "vx_n", "vy_n", "vz_n", "energy_ion", "energy_n",
+                                        "N_level1", "N_level2", "N_level3", "N_level4", "N_level5"};
     static const int pos_comp[4] = {0, 1, 8, 9}; // must stay > 0
     const std::int64_t csx = data.nx + 2, csy = data.ny + 2;
  
@@ -3007,6 +3094,16 @@ void PIP<T_EOS>::implicitSourceSolve(typename LARE::LARE3DST<T_EOS>::simulationD
     // bring the ghost cells into line with it (the packed ghost entries were frozen)
     this->UnpackArrayToViews(this->u_buf.data(), data, dataNeutral);
     this->refreshSourceGhosts();
+    if (plasma_source.ion_rec_nlevel) {
+        // fractions from the solved level densities (sum N_l = rho_n holds to the solver tolerance)
+        auto pops = plasma_source.level_populations;
+        portableWrapper::applyKernel(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
+            SAMS::T_dataType s = 0.0;
+            for (int l = 1; l <= nlevel::N_BOUND; ++l) s += std::max(pops(ix,iy,iz,l), SAMS::T_dataType(0.0));
+            if (s > 0.0) for (int l = 1; l <= nlevel::N_BOUND; ++l) pops(ix,iy,iz,l) = std::max(pops(ix,iy,iz,l), SAMS::T_dataType(0.0))/s;
+        }, portableWrapper::Range(-1, data.nx), portableWrapper::Range(-1, data.ny), portableWrapper::Range(-1, data.nz));
+        portableWrapper::fence();
+    }
 }
  
 // f = F(u): write the trial state into the live arrays, evaluate the exact two-fluid
@@ -3030,9 +3127,13 @@ void PIP<T_EOS>::PackViewsToArray(typename LARE::LARE3DST<T_EOS>::simulationData
     using Range = portableWrapper::Range;
     const std::int64_t sx = data.nx + 2, sy = data.ny + 2;
  
+    const int nv = petsc_stride;
+    const bool nl = nv > petsc_nfluid;
+    auto pops = this->petsc_ctx.plasma_source->level_populations;
     portableWrapper::applyKernel(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
         const std::int64_t cell = ((static_cast<std::int64_t>(iz) + 1) * sy + (iy + 1)) * sx + (ix + 1);
-        const std::int64_t idx = cell * 10;
+        const std::int64_t idx = cell * nv;
+        if (nl) for (int l = 1; l <= nlevel::N_BOUND; ++l) u_raw[idx + petsc_nfluid - 1 + l] = dataNeutral.rho(ix, iy, iz)*pops(ix, iy, iz, l);
  
         u_raw[idx + 0] = data.rho(ix, iy, iz);
         u_raw[idx + 1] = dataNeutral.rho(ix, iy, iz);
@@ -3054,9 +3155,15 @@ void PIP<T_EOS>::UnpackArrayToViews(const double *u_raw,
     using Range = portableWrapper::Range;
     const std::int64_t sx = data.nx + 2, sy = data.ny + 2;
  
+    const int nv = petsc_stride;
+    const bool nl = nv > petsc_nfluid;
+    auto pops = this->petsc_ctx.plasma_source->level_populations;
     portableWrapper::applyKernel(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
         const std::int64_t cell = ((static_cast<std::int64_t>(iz) + 1) * sy + (iy + 1)) * sx + (ix + 1);
-        const std::int64_t idx = cell * 10;
+        const std::int64_t idx = cell * nv;
+        // n-level: the fractions of the trial state (N_l / rho_n, not renormalised, so that the population
+        // sources and the fluids' Gamma_ion come from the same N_l)
+        if (nl) for (int l = 1; l <= nlevel::N_BOUND; ++l) pops(ix, iy, iz, l) = u_raw[idx + petsc_nfluid - 1 + l]/u_raw[idx + 1];
  
         data.rho(ix, iy, iz)           = u_raw[idx + 0];
         dataNeutral.rho(ix, iy, iz)    = u_raw[idx + 1];
@@ -3082,9 +3189,14 @@ void PIP<T_EOS>::PackSourcesToArray(data_two_fluid_source &plasma_source,
     using Range = portableWrapper::Range;
     const std::int64_t sx = data.nx + 2, sy = data.ny + 2;
  
+    const int nv = petsc_stride;
+    const bool nl = nv > petsc_nfluid;
+    auto pops = plasma_source.level_populations;
+    auto rates = plasma_source.level_rates;
+    auto rho_n = this->petsc_ctx.dataNeutral->rho;
     portableWrapper::applyKernel(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
         const std::int64_t cell = ((static_cast<std::int64_t>(iz) + 1) * sy + (iy + 1)) * sx + (ix + 1);
-        const std::int64_t idx = cell * 10;
+        const std::int64_t idx = cell * nv;
         // The unknowns are the interior points only, identical on both sides of the domain:
         // cell-centred components (densities, energies) on cells 1..n, vertex-centred components
         // (velocities) on vertices 0..n. Every other packed entry is a ghost: its source is zero, so
@@ -3103,6 +3215,18 @@ void PIP<T_EOS>::PackSourcesToArray(data_two_fluid_source &plasma_source,
         f_raw[idx + 7] = vertex_ghost ? 0.0 : plasma_source.source_v_z_n(ix, iy, iz);
         f_raw[idx + 8] = cell_ghost   ? 0.0 : plasma_source.source_energy(ix, iy, iz);
         f_raw[idx + 9] = cell_ghost   ? 0.0 : plasma_source.source_energy_n(ix, iy, iz);
+        if (nl) {
+            // n-level: dN_j/dt = sum_i N_i R_ij - N_j sum_k R_jk (N_6 = rho_p) with the rates of this trial state;
+            // summed over the bound levels this is the neutral mass source, so sum N_l = rho_n is kept
+            double N[nlevel::N_STATES];
+            for (int l = 1; l <= nlevel::N_BOUND; ++l) N[l] = rho_n(ix, iy, iz)*pops(ix, iy, iz, l);
+            N[nlevel::ION] = data.rho(ix, iy, iz);
+            for (int j = 1; j <= nlevel::N_BOUND; ++j) {
+                double g = 0.0;
+                for (int i = 1; i <= nlevel::ION; ++i) if (i != j) g += N[i]*rates(ix, iy, iz, i, j) - N[j]*rates(ix, iy, iz, j, i);
+                f_raw[idx + petsc_nfluid - 1 + j] = cell_ghost ? 0.0 : g;
+            }
+        }
     }, Range(-1, data.nx), Range(-1, data.ny), Range(-1, data.nz));
 }
  
