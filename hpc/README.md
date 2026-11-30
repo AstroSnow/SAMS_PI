@@ -154,6 +154,29 @@ hpc/long_runs.sh status                         # time, step and status of each 
 - **Node count:** `NODES=2` before `submit` uses 2 nodes per run. Keep it the same for the whole run.
 - **Expected length:** about 12 h per run on one node, if the code scales to 128 ranks (step 5). The chain covers any overrun.
 
+### The same three runs on a large workstation (no scheduler)
+
+On a machine without Slurm, `long_runs.sh run` starts the three cases directly with `mpirun`, each detached (`nohup`) on `RANKS` ranks. Where there is no `sbatch`, the script sources `hpc/env_local.sh` instead of the DIaL3 environment.
+
+```bash
+git clone https://github.com/AstroSnow/SAMS_PI.git SAMS && cd SAMS && git checkout TwoFluidWIP
+export MPI_PREFIX=/path/to/openmpi       # only if mpicxx/mpirun are not already on PATH
+source hpc/env_local.sh                  # checks the tools; runs go to $SAMS_SCRATCH (default $HOME/sams_runs)
+hpc/long_runs.sh build                   # three executables in sams_bin/
+RANKS=64 hpc/long_runs.sh run            # coll, ir and irip side by side, 64 ranks each
+hpc/long_runs.sh status                  # time, step and status of each run
+```
+
+- **Requirements:** a C++20 compiler (GCC 12 or newer) behind `mpicxx`, any MPI, HDF5, CMake, pkg-config and python3. NetCDF and PETSc are not needed.
+- **Choosing `RANKS`:** use physical cores, not hyperthreads. A 384-thread machine is probably 192 cores, so 3 × 64.
+- **Expected length:** at this workstation's per-core speed, about 2.2 days for `coll` and `irip` and about 3 days for `ir`, whose time step shrinks late in the run. A newer CPU should be faster.
+- **Checkpoints and restarts:**
+  - Each run writes a checkpoint every `CKPT_DT` (100).
+  - Running `hpc/long_runs.sh run` again continues any run that has stopped (a reboot, a crash) from its last checkpoint.
+  - It skips any run that is still going (`pid` file in the run directory) or complete.
+- **Rank count:** a restart needs the same `RANKS`.
+- **Core binding:** the three runs share the machine, so ranks are not bound to cores (`MPIRUN_ARGS=--bind-to none`).
+
 ## 7. Restart files: details
 
 These are controlled by environment variables, which `sams_job.slurm` sets. They can also be used directly:
