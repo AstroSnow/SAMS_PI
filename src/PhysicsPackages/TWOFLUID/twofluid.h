@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cassert>
 #include <string>
 #include <vector>
@@ -71,7 +72,9 @@ namespace TWOFLUID
 
         LARE::T_dataType alpha0; // Coupling coefficient
         
-        SAMS::T_dataType ref_rec; //Reference recombination rate
+        SAMS::T_dataType ref_rec; //Reference recombination rate [s^-1 for the n-level model]
+        SAMS::T_dataType t_unit = 1.0; // n-level model: simulation time unit in s (t_ir/ref_rec)
+        bool nlevel_radiation = true;  // n-level model: include the radiative rates (T_rad field of the tables)
         
         LARE::volumeArray4D level_populations; //4D array of level populations per cell
         LARE::volumeArray5D level_rates; //5D array of all the rates per cell
@@ -384,12 +387,9 @@ namespace TWOFLUID
             
             using T_dataType = SAMS::T_dataType;
 
-            void initialize(LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral, data_two_fluid_source &plasma_source){
-                if (plasma_source.ion_rec_nlevel) {
-                    two_fluid_read_rates(plasma_source);
-                    two_fluid_test_rates(plasma_source);
-                }
-                };
+            // (the n-level rate tables are read in initialiseSource: initialize runs before the problem's
+            // controlVariables, so ion_rec_nlevel is not yet known here)
+            void initialize(LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral, data_two_fluid_source &plasma_source){};
             void defaultValues(data_two_fluid_source & plasma_source);
             void allocate(data_two_fluid_source &plasma_source,SAMS::harness &harness);
             void registerVariables(SAMS::harness &harness,data_two_fluid_source &plasma_source);
@@ -415,7 +415,16 @@ namespace TWOFLUID
                 setNormalisation(data,dataNeutral,plasma_source); // must precede get_ac and the rates
                 printf("Getting IC for two_fluid rates \n");
                 get_ac(data,dataNeutral,plasma_source);
-                if (plasma_source.ion_rec_nlevel) {set_reference_recombination(data,plasma_source);}
+                if (plasma_source.ion_rec_nlevel) {
+                    two_fluid_read_rates(plasma_source);
+                    if (plasma_source.grid_logT.data() == nullptr) {
+                        printf("PIP: ion_rec_nlevel needs the rate tables (%s, a build with USE_NETCDF=ON); stopping\n",
+                               plasma_source.data_path.c_str());
+                        std::abort();
+                    }
+                    two_fluid_test_rates(plasma_source);
+                    set_reference_recombination(data,plasma_source);
+                }
                 if (plasma_source.ion_rec_empirical) {
                     // A_heat = phi_I at t = 0 (eq. 18): the rates (and hence ion_loss) must exist first
                     ion_rec_rates_empirical(data,dataNeutral,plasma_source);

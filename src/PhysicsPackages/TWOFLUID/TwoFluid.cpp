@@ -22,6 +22,7 @@
 #include "io/writerProto.h"
 
 #include "twofluid.h"
+#include "nlevel_rates.h"
 
 #include "variableRegistry.h"
 #include "axisRegistry.h"
@@ -588,131 +589,70 @@ namespace TWOFLUID
                 LARE::T_dataType Te_0=plasma_source.T0/1.1604e4; //Calculate electron temperature in eV
                 plasma_source.ref_rec=2.6e-19*(plasma_source.n0*1.0e6)/std::sqrt(Te_0);  //reference recombination rate (n0 converted to m^-3)
             };
-            if (plasma_source.ion_rec_nlevel) { 
-                plasma_source.ref_rec=0.0;
-                LARE::T_dataType kb_ev=8.617333e-5; //Kb in eV/K
-                LARE::T_dataType h_ev=4.135668e-15; //plancks constant in ev s
-                LARE::T_dataType mass_electron=9.10938356e-31; //electron mass in kg
-                LARE::T_indexType nLevels=6;
-                
-                std::vector<LARE::T_dataType> Eion = {0,13.6,3.4,1.51,0.85,0.54,0.0};
-                std::vector<LARE::T_dataType> gn = {0,2,8,18,32,50,1};
-                
-                for (LARE::T_indexType lower_level = 1; lower_level < nLevels; ++lower_level) {
-                    LARE::T_dataType rate_coefficient = interpolate_collisional_ionisation(plasma_source,
-                                                                                           plasma_source.T0, 
-                                                                                           lower_level);
-                    //Ionisation rate
-                    LARE::T_dataType ion_rate=plasma_source.n0*rate_coefficient* 
-                                            std::exp((Eion[lower_level]-Eion[nLevels])/(kb_ev*plasma_source.T0));
-                    //Recombination rate
-                    LARE::T_dataType sahaRatio= plasma_source.n0*gn[lower_level]* 
-                    std::pow(2.0*std::numbers::pi*kb_ev*plasma_source.T0*mass_electron/h_ev,-3.0/2.0);
-                    LARE::T_dataType rec_rate=sahaRatio*ion_rate;
-                    
-                    //printf("Reference recombination rate %G %G %G\n",rec_rate,plasma_source.n0,plasma_source.T0); 
-                    plasma_source.ref_rec+=rec_rate;
-                };
-                plasma_source.ref_rec=plasma_source.ref_rec*plasma_source.n0; //This all needs checking
-                printf("Reference recombination rate %e \n",plasma_source.ref_rec); 
-            };    
-            //exit(0);
+            if (plasma_source.ion_rec_nlevel) {
+                // Time unit of the n-level model, by the convention of the empirical model: the total
+                // recombination frequency per ion at the reference state (T0, n_e0 = n0) is t_ir in
+                // simulation units. ref_rec = Gamma_rec,ref [s^-1]; t_unit = t_ir/ref_rec [s] is the
+                // simulation time unit, and a rate R [s^-1] is R*t_unit in simulation units.
+                double R[nlevel::N_STATES][nlevel::N_STATES];
+                const double ne0 = plasma_source.n0*1.0e6;   // n0: reference electron number density in cm^-3
+                nlevel::rate_matrix(plasma_source, plasma_source.T0, ne0, plasma_source.nlevel_radiation, R);
+                plasma_source.ref_rec = 0.0;
+                for (int l = 1; l <= nlevel::N_BOUND; ++l) plasma_source.ref_rec += R[nlevel::ION][l];
+                plasma_source.t_unit = plasma_source.t_ir/plasma_source.ref_rec;
+                printf("n-level model: reference state T0 = %g K, n_e0 = %g m^-3 (n0), radiation %s\n",
+                       static_cast<double>(plasma_source.T0), ne0, plasma_source.nlevel_radiation ? "on" : "off");
+                printf("  Gamma_rec,ref = %e s^-1, time unit t_ir/Gamma_rec,ref = %e s\n",
+                       static_cast<double>(plasma_source.ref_rec), static_cast<double>(plasma_source.t_unit));
+            };
         }
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-//multi-level hydrogen rates
+//multi-level hydrogen rates (see nlevel_rates.h for the rates and their sources)
     template<typename T_EOS>
         void PIP<T_EOS>::ion_rec_rates_nlevel(LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral, data_two_fluid_source &plasma_source){
-
-            //Much of this should go elsewhere
-            SAMS::T_dataType T0=plasma_source.T0; //Reference temperature
-            SAMS::T_dataType n0=plasma_source.n0;//data.ne_reference; //Reference electron number density
-            SAMS::T_dataType t_ir=plasma_source.t_ir; //Reference recombination timescale (relative to collisional timescale)
-            LARE::T_indexType nLevels=6;
-
-            LARE::T_dataType Te_0=T0/1.1604e4; //Calculate electron temperature in eV
-            LARE::T_dataType rec_fac=2.6e-19*(n0*1.0e6)/std::sqrt(Te_0);  //reference recombination rate (n0 converted to m^-3)
-
-            //initial equilibrium fractions
-            LARE::T_dataType ioneq=(2.6e-19/std::sqrt(Te_0))/(2.91e-14/(0.232+13.6/Te_0)*std::pow(13.6/Te_0,0.39)*std::exp(-13.6/Te_0));
-            LARE::T_dataType f_n=ioneq/(ioneq+1.0);
-            LARE::T_dataType f_p=1.0-f_n;
-            LARE::T_dataType f_p_p=2.0*f_p/(f_n+2.0*f_p);
-            
-            LARE::T_dataType tfac=0.5*f_p_p/f_p; //Normalisation assumes bulk sound speed normalisation
-            
-            LARE::T_dataType kb_ev=8.617333e-5; //Kb in eV/K
-            LARE::T_dataType h_ev=4.135668e-15; //plancks constant in ev s
-            LARE::T_dataType mass_electron=9.10938356e-31; //electron mass in kg
-            
-            std::vector<LARE::T_dataType> Eion = {0,13.6,3.4,1.51,0.85,0.54,0.0};
-            //for (int i = 1; i <= 6; ++i) Eion[i] = Eion[i] / 13.6 * 2.18e-18;
-            
-            std::vector<LARE::T_dataType> gn = {0,2,8,18,32,50,1};
-            
-            /////////////////////////////
+            // Conversions, as in ion_rec_rates_empirical: T[K] = T0 T_sim/T_norm with the plasma (ion)
+            // temperature T_sim = gamma (gamma-1) energy_ion/2. n0 [cm^-3] is the electron number density of
+            // the reference state, whose plasma density is xi_p0 rho_ref, so n_e [m^-3] = n0 1e6 rho_p/(xi_p0 rho_ref)
+            const double T0 = plasma_source.T0, T_norm = plasma_source.T_norm;
+            const double n0_m3 = plasma_source.n0*1.0e6/(plasma_source.xi_p0*plasma_source.rho_ref);
+            const double t_unit = plasma_source.t_unit;
+            const bool radiation = plasma_source.nlevel_radiation;
             using Range = portableWrapper::Range;
             portableWrapper::applyKernel(LAMBDA(LARE::T_indexType ix, LARE::T_indexType iy, LARE::T_indexType iz) {
-                //Get Temperature and number density
-                LARE::T_dataType temperature_electron = 0.5*data.gas_gamma*data.energy_ion(ix,iy,iz)*(data.gas_gamma-1.0)*T0;
-                LARE::T_dataType numberDensity_electron=data.rho(ix,iy,iz)*n0; 
-                
-                
-                for (LARE::T_indexType lower_level = 1; lower_level < nLevels; ++lower_level) {
-                    //Loop over (de)excitation
-                    for (LARE::T_indexType upper_level = lower_level + 1; upper_level < nLevels; ++upper_level) {
-                        //Get collisional rate coefficient
-                        LARE::T_dataType rate_coefficient = interpolate_collisional_excitation(plasma_source, temperature_electron, lower_level, upper_level);
-                        // triangular work for this cell
-                        //Excitation rate
-                        plasma_source.level_rates(ix,iy,iz,lower_level,upper_level)=gn[lower_level]/gn[upper_level]*numberDensity_electron*rate_coefficient;
-                        //De-Excitation rate
-                        plasma_source.level_rates(ix,iy,iz,upper_level,lower_level)=numberDensity_electron*rate_coefficient*
-                                                std::exp((Eion[lower_level]-Eion[upper_level])/(kb_ev*temperature_electron));
-                                                
-                        plasma_source.ion_loss(ix,iy,iz)-=Eion[lower_level]*
-                                                          plasma_source.level_populations(ix,iy,iz,lower_level)*
-                                                          plasma_source.level_rates(ix,iy,iz,lower_level,upper_level)
-                                                          /kb_ev/T0/data.gas_gamma;
-                        plasma_source.ion_heating(ix,iy,iz)+=Eion[upper_level]*
-                                                             plasma_source.level_populations(ix,iy,iz,upper_level)*
-                                                             plasma_source.level_rates(ix,iy,iz,upper_level,lower_level)
-                                                             /kb_ev/T0/data.gas_gamma;
-                                                
-                        // Radiative Rates
-                        LARE::T_dataType rad_exciation = get_radiative_excitation(plasma_source, lower_level, upper_level);
-                        LARE::T_dataType rad_deexciation = get_radiative_de_excitation(plasma_source, lower_level, upper_level);
-                    }
-                    //Calculate ionisation and recombination
-                    //LARE::T_dataType rate_coefficient = interpolate_rates(plasma_source, temperature_electron, 
-                    //                                        lower_level, nLevels);
-                    LARE::T_dataType rate_coefficient = interpolate_collisional_ionisation(plasma_source,
-                                                                                           temperature_electron, 
-                                                                                           lower_level);
-                    //Ionisation rate
-                    plasma_source.level_rates(ix,iy,iz,lower_level,nLevels)=numberDensity_electron*rate_coefficient* 
-                                            std::exp((Eion[lower_level]-Eion[nLevels])/(kb_ev*temperature_electron));
-                    //Recombination rate
-                    LARE::T_dataType sahaRatio= numberDensity_electron*gn[lower_level]* 
-                    std::pow(2.0*std::numbers::pi*kb_ev*temperature_electron*mass_electron/h_ev,-3.0/2.0);
-                    plasma_source.level_rates(ix,iy,iz,nLevels,lower_level)=sahaRatio*plasma_source.level_rates(ix,iy,iz,
-                                                                                                                lower_level,
-                                                                                                                nLevels);
-                                                                                                                
-                    //Radiative ionisation
-                    LARE::T_dataType rad_ion_coefficient = get_radiative_ionisation(plasma_source, lower_level);
-                    LARE::T_dataType rad_rec_coefficient = sahaRatio*interpolate_radiative_recombination(plasma_source, temperature_electron, lower_level);
-                    
+                const double T_sim = 0.5*data.gas_gamma*data.energy_ion(ix,iy,iz)*(data.gas_gamma-1.0);
+                const double T_K = T0*T_sim/T_norm;
+                const double n_e = data.rho(ix,iy,iz)*n0_m3;
+                double R[nlevel::N_STATES][nlevel::N_STATES];
+                nlevel::rate_matrix(plasma_source, T_K, n_e, radiation, R);
+                // rates per particle in simulation units, kept for the population update
+                for (int i = 1; i <= nlevel::ION; ++i)
+                    for (int j = 1; j <= nlevel::ION; ++j)
+                        plasma_source.level_rates(ix,iy,iz,i,j) = R[i][j]*t_unit;
+
+                // Fractions of the neutrals in each bound level. Until the populations are initialised and
+                // evolved (later steps), use the statistical equilibrium of the rate matrix in this cell.
+                double f[nlevel::N_STATES], nb = 0.0;
+                for (int l = 1; l <= nlevel::N_BOUND; ++l) nb += plasma_source.level_populations(ix,iy,iz,l);
+                if (nb > 0.0) {
+                    for (int l = 1; l <= nlevel::N_BOUND; ++l) f[l] = plasma_source.level_populations(ix,iy,iz,l)/nb;
+                } else {
+                    nlevel::steady_state(R, f);
+                    nb = 0.0;
+                    for (int l = 1; l <= nlevel::N_BOUND; ++l) nb += f[l];
+                    for (int l = 1; l <= nlevel::N_BOUND; ++l) f[l] = nb > 0.0 ? f[l]/nb : (l == 1 ? 1.0 : 0.0);
                 }
-                //Get ionisation and recomination rates
-                plasma_source.gm_rec(ix,iy,iz)=0.0;
-                plasma_source.gm_ion(ix,iy,iz)=0.0;
-            	for (LARE::T_indexType lower_level = 1; lower_level < nLevels; ++lower_level) {
-            	    plasma_source.gm_rec(ix,iy,iz)+=plasma_source.level_rates(ix,iy,iz,nLevels,lower_level);
-            	    plasma_source.gm_ion(ix,iy,iz)+=plasma_source.level_rates(ix,iy,iz,lower_level,nLevels)*plasma_source.level_populations(ix,iy,iz,lower_level);
-            	}
-            	plasma_source.gm_rec(ix,iy,iz)=plasma_source.gm_rec(ix,iy,iz)/plasma_source.ref_rec;
-            	plasma_source.gm_ion(ix,iy,iz)=plasma_source.gm_ion(ix,iy,iz)/dataNeutral.rho(ix,iy,iz)/plasma_source.ref_rec; //Need to normalise the ionisation rate 
+                // Gamma_rec: recombinations per ion; Gamma_ion: ionisations per neutral
+                double grec = 0.0, gion = 0.0;
+                for (int l = 1; l <= nlevel::N_BOUND; ++l) {
+                    grec += R[nlevel::ION][l];
+                    gion += f[l]*R[l][nlevel::ION];
+                }
+                plasma_source.gm_rec(ix,iy,iz) = grec*t_unit;
+                plasma_source.gm_ion(ix,iy,iz) = gion*t_unit;
+                // energy exchange of the n-level model: not yet implemented
+                plasma_source.ion_loss(ix,iy,iz) = 0.0;
+                plasma_source.ion_heating(ix,iy,iz) = 0.0;
             }, Range(-1,data.nx+1), Range(-1,data.ny+1), Range(-1,data.nz+1));
             portableWrapper::fence();
             /*

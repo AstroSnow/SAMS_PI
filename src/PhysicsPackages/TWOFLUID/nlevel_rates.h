@@ -1,0 +1,156 @@
+#ifndef TWOFLUID_NLEVEL_RATES_H
+#define TWOFLUID_NLEVEL_RATES_H
+
+/*
+ * n-level hydrogen model: transition rates between the 5 bound levels and the continuum.
+ *
+ * States are numbered 1..5 (bound levels n = 1..5) and 6 (the ion, H+); index 0 is unused, matching
+ * the level_populations / level_rates arrays. rates[i][j] is the rate of i -> j PER PARTICLE in state i,
+ * in s^-1, so that dN_j/dt = sum_i N_i rates[i][j] - N_j sum_k rates[j][k].
+ *
+ * From the tables of sams_atomic_rates (data/hydrogen_atomic_rates.nc, SI units):
+ *   q_lu(T)   collisional excitation rate coefficient l -> u               [m^3 s^-1]
+ *   S_l(T)    collisional ionisation rate coefficient l -> ion (Johnson)  [m^3 s^-1]
+ *   RR_l(T)   radiative recombination integral 4 pi int a/(h nu) (2 h nu^3/c^2 + J) e^{-h nu/kT} dnu
+ *             (without the LTE ratio, which depends on n_e)                [s^-1]
+ *   P_l       photoionisation rate in the radiation field T_rad             [s^-1]
+ *   B_lu J, (A + B J)_ul  radiative excitation / de-excitation in T_rad     [s^-1]
+ * Rates per particle:
+ *   l -> u (collisional)   n_e q_lu
+ *   u -> l (collisional)   n_e q_lu (g_l/g_u) exp(+dE_lu/kT)              (detailed balance)
+ *   l -> ion               n_e S_l  (+ P_l with radiation)
+ *   ion -> l               n_e Phi_l n_e S_l (three-body)  (+ n_e Phi_l RR_l, radiative, with radiation)
+ *   with the Saha factor Phi_l = (n_l/(n_e n_ion))_LTE = g_l/(2 g_ion) (h^2/(2 pi m_e k T))^{3/2} exp(I_l/kT).
+ * With collisions only, the steady state of these rates is the Saha-Boltzmann (LTE) distribution.
+ * Products of large and small exponentials (Phi_l contains e^{+I/kT}, S_l and RR_l about e^{-I/kT}) are
+ * formed from logarithms, so they neither overflow nor underflow at low temperature.
+ */
+
+#include <cmath>
+
+namespace TWOFLUID
+{
+namespace nlevel
+{
+    constexpr int N_BOUND = 5;          // bound levels n = 1..5
+    constexpr int ION = N_BOUND + 1;    // index of the ion (continuum) state
+    constexpr int N_STATES = ION + 1;   // array size (index 0 unused)
+
+    // Ionisation energies of the bound levels [eV] (NIST, as in sams_atomic_rates) and statistical weights
+    constexpr double E_ION_EV[N_STATES] = {0.0, 13.598433, 3.399608, 1.510937, 0.849902, 0.543937, 0.0};
+    constexpr double G_LEVEL[N_STATES] = {0.0, 2.0, 8.0, 18.0, 32.0, 50.0, 1.0};
+
+    // SI constants
+    constexpr double K_B = 1.380649e-23;       // J K^-1
+    constexpr double H_PL = 6.62607015e-34;    // J s
+    constexpr double M_ELEC = 9.1093837015e-31;   // kg
+    constexpr double EV = 1.602176634e-19;     // J
+    constexpr double PI_C = 3.14159265358979323846;
+    constexpr double LN10 = 2.302585092994046;
+
+    // log10 of a tabulated rate at log10(T), linear in log10 between table points (the tables are
+    // smooth in log space). Returns -HUGE for a zero entry.
+    template<typename T_grid, typename T_get>
+    inline double log10_table(const T_grid &grid_logT, double logT, T_get value)
+    {
+        const auto lb = grid_logT.getLowerBound(0), ub = grid_logT.getUpperBound(0);
+        auto i0 = lb;
+        if (logT <= grid_logT(lb)) i0 = lb;
+        else if (logT >= grid_logT(ub)) i0 = ub - 1;
+        else { for (auto i = lb; i < ub; ++i) if (grid_logT(i) <= logT && logT < grid_logT(i + 1)) { i0 = i; break; } }
+        double t = (logT - grid_logT(i0)) / (grid_logT(i0 + 1) - grid_logT(i0));
+        t = std::fmin(std::fmax(t, 0.0), 1.0);   // no extrapolation beyond the table
+        const double v0 = value(i0), v1 = value(i0 + 1);
+        if (v0 <= 0.0 || v1 <= 0.0) return -HUGE_VAL;
+        return std::log10(v0) + (std::log10(v1) - std::log10(v0)) * t;
+    }
+
+    inline double pow10_safe(double x) { return x < -300.0 ? 0.0 : (x > 300.0 ? 1.0e300 : std::pow(10.0, x)); }
+
+    // log10 of the Saha factor Phi_l [m^3] at temperature T [K]
+    inline double log10_saha(int l, double T)
+    {
+        const double kT = K_B * T;
+        return std::log10(G_LEVEL[l] / (2.0 * G_LEVEL[ION]))
+             + 1.5 * std::log10(H_PL * H_PL / (2.0 * PI_C * M_ELEC * kT))
+             + E_ION_EV[l] * EV / kT / LN10;
+    }
+
+    /*
+     * Fill rates[i][j] (s^-1 per particle in state i) at electron temperature T [K] and electron density
+     * n_e [m^-3]. ps: data_two_fluid_source with the tables loaded (level_offset: level number of index 0).
+     * radiation: include the radiative rates (photo-excitation, -de-excitation, -ionisation, radiative
+     * recombination) of the T_rad radiation field of the tables.
+     */
+    template<typename T_ps>
+    inline void rate_matrix(const T_ps &ps, double T, double n_e, bool radiation, double rates[N_STATES][N_STATES])
+    {
+        for (int i = 0; i < N_STATES; ++i) for (int j = 0; j < N_STATES; ++j) rates[i][j] = 0.0;
+        const double logT = std::log10(T), kT = K_B * T, log_ne = std::log10(n_e);
+        const int off = ps.level_offset;
+        for (int l = 1; l <= N_BOUND; ++l) {
+            for (int u = l + 1; u <= N_BOUND; ++u) {
+                const double lq = log10_table(ps.grid_logT, logT, [&](auto it) { return ps.collisional_excitation_rates(it, l - off, u - off); });
+                const double dE = (E_ION_EV[l] - E_ION_EV[u]) * EV;
+                rates[l][u] = pow10_safe(log_ne + lq);
+                rates[u][l] = pow10_safe(log_ne + lq + std::log10(G_LEVEL[l] / G_LEVEL[u]) + dE / kT / LN10);
+                if (radiation) {
+                    rates[l][u] += ps.radiative_excitation_rates(l - off, u - off);
+                    rates[u][l] += ps.radiative_de_excitation_rates(l - off, u - off);
+                }
+            }
+            const double lS = log10_table(ps.grid_logT, logT, [&](auto it) { return ps.collisional_ionisation_rates(it, l - off); });
+            const double lphi = log10_saha(l, T);
+            rates[l][ION] = pow10_safe(log_ne + lS);
+            rates[ION][l] = pow10_safe(2.0 * log_ne + lphi + lS);                 // three-body
+            if (radiation) {
+                const double lRR = log10_table(ps.grid_logT, logT, [&](auto it) { return ps.radiative_recombination_rates(it, l - off); });
+                rates[l][ION] += ps.radiative_ionisation_rates(l - off);
+                rates[ION][l] += pow10_safe(log_ne + lphi + lRR);                   // radiative
+            }
+        }
+    }
+
+    // Saha-Boltzmann (LTE) populations at T [K], n_e [m^-3], as fractions of all hydrogen (bound + ion)
+    inline void lte_populations(double T, double n_e, double pop[N_STATES])
+    {
+        double sum = 0.0;
+        pop[0] = 0.0;
+        pop[ION] = 1.0;
+        for (int l = 1; l <= N_BOUND; ++l) pop[l] = pow10_safe(std::log10(n_e) + log10_saha(l, T));   // n_l / n_ion
+        for (int l = 1; l <= ION; ++l) sum += pop[l];
+        for (int l = 1; l <= ION; ++l) pop[l] /= sum;
+    }
+
+    // Steady state of the rate matrix (fractions summing to 1), by Gaussian elimination with partial pivoting
+    // of sum_i N_i (rates[i][j] - delta_ij sum_k rates[j][k]) = 0 with one equation replaced by sum N = 1.
+    inline void steady_state(const double rates[N_STATES][N_STATES], double pop[N_STATES])
+    {
+        constexpr int n = ION;
+        double A[n][n + 1];
+        for (int j = 0; j < n; ++j) {
+            for (int i = 0; i < n; ++i) A[j][i] = rates[i + 1][j + 1];
+            double out = 0.0;
+            for (int k = 1; k <= ION; ++k) out += rates[j + 1][k];
+            A[j][j] -= out;
+            A[j][n] = 0.0;
+        }
+        for (int i = 0; i < n; ++i) A[n - 1][i] = 1.0;
+        A[n - 1][n] = 1.0;
+        for (int c = 0; c < n; ++c) {
+            int p = c;
+            for (int r = c + 1; r < n; ++r) if (std::fabs(A[r][c]) > std::fabs(A[p][c])) p = r;
+            for (int k = 0; k <= n; ++k) std::swap(A[c][k], A[p][k]);
+            for (int r = 0; r < n; ++r) {
+                if (r == c || A[c][c] == 0.0) continue;
+                const double f = A[r][c] / A[c][c];
+                for (int k = c; k <= n; ++k) A[r][k] -= f * A[c][k];
+            }
+        }
+        pop[0] = 0.0;
+        for (int i = 0; i < n; ++i) pop[i + 1] = A[i][i] != 0.0 ? A[i][n] / A[i][i] : 0.0;
+    }
+} // namespace nlevel
+} // namespace TWOFLUID
+
+#endif // TWOFLUID_NLEVEL_RATES_H
