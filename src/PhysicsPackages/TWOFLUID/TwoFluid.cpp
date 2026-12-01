@@ -3078,6 +3078,37 @@ void PIP<T_EOS>::implicitSourceSolve(typename LARE::LARE3DST<T_EOS>::simulationD
     // The callback writes trial states into data/dataNeutral. Keep the starting state so a
     // failed solve can be rolled back.
     this->u_start_buf = this->u_buf;
+
+    // Energy-conserving frictional heating (vertex_frictional_heating). With it, the source terms carry no
+    // friction heat (it is returned at the vertices by apply_two_fluid_source in the explicit path, which the
+    // implicit path does not use), so without the lines below the implicit solve had no frictional heating at
+    // all. As in the explicit path, the kinetic energy each vertex loses over the solve (from its masses and
+    // velocities before and after) goes back as heat, 1/8 to each of its 8 cells, split between the fluids as
+    // the model heats them: collisional friction C = alpha rho_p rho_n |v_D|^2 half to each, and 1/2 Gamma_ion rho_n
+    // |v_D|^2 to the plasma, 1/2 Gamma_rec rho_p |v_D|^2 to the neutrals.
+    using Range = portableWrapper::Range;
+    const bool vfh = plasma_source.vertex_frictional_heating;
+    const bool ir_on = plasma_source.ion_rec_empirical || plasma_source.ion_rec_nlevel;
+    portableWrapper::portableArrayManager fhManager;
+    LARE::volumeArray ke0;
+    auto vertex_ke = LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) -> SAMS::T_dataType {
+        SAMS::T_dataType mp = 0.0, mn = 0.0;
+        for (int a = 0; a <= 1; ++a) for (int b = 0; b <= 1; ++b) for (int c = 0; c <= 1; ++c) {
+            mp += data.rho(ix + a, iy + b, iz + c) * data.cv(ix + a, iy + b, iz + c);
+            mn += dataNeutral.rho(ix + a, iy + b, iz + c) * data.cv(ix + a, iy + b, iz + c);
+        }
+        const SAMS::T_dataType v2p = data.vx(ix,iy,iz)*data.vx(ix,iy,iz) + data.vy(ix,iy,iz)*data.vy(ix,iy,iz) + data.vz(ix,iy,iz)*data.vz(ix,iy,iz);
+        const SAMS::T_dataType v2n = dataNeutral.vx(ix,iy,iz)*dataNeutral.vx(ix,iy,iz) + dataNeutral.vy(ix,iy,iz)*dataNeutral.vy(ix,iy,iz)
+                                   + dataNeutral.vz(ix,iy,iz)*dataNeutral.vz(ix,iy,iz);
+        return 0.0625*(mp*v2p + mn*v2n);   // (1/8 of the 8-cell mass) |v|^2 / 2
+    };
+    if (vfh) {
+        fhManager.allocate(ke0, Range(0, data.nx), Range(0, data.ny), Range(0, data.nz));
+        portableWrapper::applyKernel(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
+            ke0(ix,iy,iz) = vertex_ke(ix,iy,iz);
+        }, Range(0, data.nx), Range(0, data.ny), Range(0, data.nz));
+        portableWrapper::fence();
+    }
  
     // ---- solve ------------------------------------------------------------------------------
     // Normally one solve over dt_solve. If it fails (PETSc could not complete it, or the final state
@@ -3155,6 +3186,39 @@ void PIP<T_EOS>::implicitSourceSolve(typename LARE::LARE3DST<T_EOS>::simulationD
     // bring the ghost cells into line with it (the packed ghost entries were frozen)
     this->UnpackArrayToViews(this->u_buf.data(), data, dataNeutral);
     this->refreshSourceGhosts();
+    if (vfh) {
+        // (the rates in ac, gm_ion, gm_rec are those of the last right hand side evaluation, near the final state)
+        LARE::volumeArray fheat_p, fheat_n;
+        fhManager.allocate(fheat_p, Range(-1, data.nx + 2), Range(-1, data.ny + 2), Range(-1, data.nz + 2));
+        fhManager.allocate(fheat_n, Range(-1, data.nx + 2), Range(-1, data.ny + 2), Range(-1, data.nz + 2));
+        portableWrapper::assign(fheat_p, 0.0);
+        portableWrapper::assign(fheat_n, 0.0);
+        portableWrapper::applyKernel(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
+            const SAMS::T_dataType q = ke0(ix,iy,iz) - vertex_ke(ix,iy,iz);   // kinetic energy lost
+            SAMS::T_dataType C = 0.0, I = 0.0, R = 0.0;
+            for (int a = 0; a <= 1; ++a) for (int b = 0; b <= 1; ++b) for (int c = 0; c <= 1; ++c) {
+                C += plasma_source.ac(ix + a, iy + b, iz + c) * data.rho(ix + a, iy + b, iz + c) * dataNeutral.rho(ix + a, iy + b, iz + c);
+                if (ir_on) {
+                    I += plasma_source.gm_ion(ix + a, iy + b, iz + c) * dataNeutral.rho(ix + a, iy + b, iz + c);
+                    R += plasma_source.gm_rec(ix + a, iy + b, iz + c) * data.rho(ix + a, iy + b, iz + c);
+                }
+            }
+            const SAMS::T_dataType den = C + 0.5*(I + R);
+            const SAMS::T_dataType fp = den > 0.0 ? (0.5*C + 0.5*I)/den : 0.5;
+            const SAMS::T_dataType qp = 0.125*fp*q, qn = 0.125*(1.0 - fp)*q;
+            for (int a = 0; a <= 1; ++a) for (int b = 0; b <= 1; ++b) for (int c = 0; c <= 1; ++c) {
+                portableWrapper::atomic::accelerated::Add(fheat_p(ix + a, iy + b, iz + c), qp);
+                portableWrapper::atomic::accelerated::Add(fheat_n(ix + a, iy + b, iz + c), qn);
+            }
+        }, Range(0, data.nx), Range(0, data.ny), Range(0, data.nz));
+        portableWrapper::fence();
+        portableWrapper::applyKernel(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
+            data.energy_ion(ix,iy,iz)    += fheat_p(ix,iy,iz)/data.cv(ix,iy,iz)/data.rho(ix,iy,iz);
+            dataNeutral.energy(ix,iy,iz) += fheat_n(ix,iy,iz)/data.cv(ix,iy,iz)/dataNeutral.rho(ix,iy,iz);
+        }, Range(1, data.nx), Range(1, data.ny), Range(1, data.nz));
+        portableWrapper::fence();
+        this->refreshSourceGhosts();
+    }
     if (plasma_source.ion_rec_nlevel) {
         // fractions from the solved level densities (sum N_l = rho_n holds to the solver tolerance)
         auto pops = plasma_source.level_populations;
@@ -3175,7 +3239,7 @@ void PIP<T_EOS>::RHSAdapter(const double *u, double *f, void *user) {
     PIP *pip = c->pip;
  
     pip->UnpackArrayToViews(u, *c->data, *c->dataNeutral);
-    pip->refreshSourceGhosts(); // ghosts mirror the trial interior, as in the explicit path
+    pip->refreshSourceGhosts(true); // ghosts mirror the trial interior (no exchange with other ranks: see refreshSourceGhosts)
     pip->get_ac(*c->data, *c->dataNeutral, *c->plasma_source);
     pip->get_two_fluid_source(*c->data, *c->dataNeutral, *c->plasma_source);
     pip->PackSourcesToArray(*c->plasma_source, *c->data, f);

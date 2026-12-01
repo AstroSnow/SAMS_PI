@@ -1265,6 +1265,23 @@ namespace SAMS
 #endif
         }
 
+        /**
+         * True if the halo exchange on this axis and edge involves no OTHER rank: both partners are this rank
+         * (a periodic axis that is not split) or MPI_PROC_NULL (a real domain edge). Such an exchange is not a
+         * collective operation, so a rank can do it on its own (e.g. inside a solver whose steps differ by rank).
+         */
+        bool haloIsLocal([[maybe_unused]] int axis, [[maybe_unused]] SAMS::domain::edges edgeType) const
+        {
+#ifdef USE_MPI
+            const int sendIndex = (edgeType == SAMS::domain::edges::lower ? axis*2 : axis*2+1);
+            const int recvIndex = (edgeType == SAMS::domain::edges::lower ? axis*2+1 : axis*2);
+            auto local = [this](int n) { return n == MPI_PROC_NULL || n == this->rank; };
+            return local(neighbors[sendIndex]) && local(neighbors[recvIndex]);
+#else
+            return true;
+#endif
+        }
+
         void haloExchange([[maybe_unused]] void* data, [[maybe_unused]] int rank, [[maybe_unused]] MPI_Datatype* mpiSend, [[maybe_unused]] MPI_Datatype* mpiRecv, [[maybe_unused]] int axis)
         {
 #ifdef USE_MPI

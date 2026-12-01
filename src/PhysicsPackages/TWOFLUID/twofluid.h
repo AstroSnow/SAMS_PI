@@ -365,12 +365,16 @@ namespace TWOFLUID
 	    // direction, the same on both sides of the domain) and the ghost cells are then refreshed from
 	    // the boundary conditions. Updating ghost layers directly, as before, touched the low-side
 	    // ghosts but not the high-side ones, and left them inconsistent with the cells they mirror.
-	    void refreshSourceGhosts() {
+	    // local = true (inside the implicit solve): no communication with other MPI ranks. Each rank's PETSc
+	    // solve takes its own adaptive steps, so a halo exchange there pairs different evaluations on the ranks
+	    // and deadlocks once their numbers differ; the ghosts shared with another rank keep their values from
+	    // the start of the solve (the full refresh after the solve updates them).
+	    void refreshSourceGhosts(bool local = false) {
 	        if (!harness_ptr) return;
 	        auto &reg = harness_ptr->variableRegistry;
 	        for (const char *name : {"rho", "energy_ion", "vx", "vy", "vz",
 	                                 "LARENF/rho", "LARENF/energy", "LARENF/vx", "LARENF/vy", "LARENF/vz"}) {
-	            reg.applyBoundaryConditions(name);
+	            if (local) reg.applyBoundaryConditionsLocal(name); else reg.applyBoundaryConditions(name);
 	        }
 	        portableWrapper::fence();
 	    }

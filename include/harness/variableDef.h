@@ -15,6 +15,7 @@
 #ifndef SAMS_VARIABLEDEF_H
 #define SAMS_VARIABLEDEF_H
 
+#include <initializer_list>
 #include <array>
 #include <stdexcept>
 #include <string>
@@ -612,6 +613,26 @@ namespace SAMS {
         void applyBoundaryConditions(){
             for(int dim=0; dim<rank; dim++){
                 applyBoundaryConditions(dim);
+            }
+        }
+
+        /**
+         * As applyBoundaryConditions(), but without communication with other MPI ranks: the halo exchanges that
+         * involve only this rank (unsplit periodic axes) and the physical boundary conditions are applied; ghost
+         * cells shared with another rank keep their values. Safe to call when the ranks are not in step.
+         */
+        void applyBoundaryConditionsLocal(){
+            for(int dim=0; dim<rank; dim++){
+                for (auto edge : {SAMS::domain::edges::lower, SAMS::domain::edges::upper}) {
+                    // as applyBoundaryConditions(dim, edge), with the halo exchange only when it is local. (The
+                    // exchange of an edge sends towards that edge and receives from the opposite neighbour, so on a
+                    // real edge it may still involve another rank; the physical conditions are applied regardless.)
+                    if (mpiMgr.haloIsLocal(dim, edge)) haloExchange(dim, edge);
+                    if (!isEdge[dim*2 + static_cast<int>(edge)]) continue;
+                    for(auto &bc : boundaryConditionList[dim][static_cast<int>(edge)]){
+                        bc->apply(dim, edge);
+                    }
+                }
             }
         }
 

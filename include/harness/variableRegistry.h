@@ -465,6 +465,17 @@ namespace SAMS{
             it->second.applyBoundaryConditions();
         }
 
+        /**
+         * Boundary conditions without communication with other MPI ranks (see variableDef::applyBoundaryConditionsLocal)
+         */
+        void applyBoundaryConditionsLocal(const std::string &name){
+            auto it = variables.find(name);
+            if(it == variables.end()){
+                throw std::runtime_error("Error: variable " + name + " not found in registry\n");
+            }
+            it->second.applyBoundaryConditionsLocal();
+        }
+
         /** 
          * Do a halo exchange for a named variable
          */
