@@ -1016,15 +1016,26 @@ fprintf(stdout, "  radiative_excitation     (%d->%d) : %e\n",
 
         SAMS::T_dataType vd2 = dvx*dvx + dvy*dvy + dvz*dvz;
        
+        // The energy sources so far (the collisional thermal exchange and friction, get_collisional_source_terms)
+        // are energy DENSITY rates divided by the masses BEFORE this update, but the update applies the specific
+        // energy change to the masses AFTER it. Where ionisation/recombination changes the masses, the plasma then
+        // gained rho_p' alpha rho_n X while the neutrals lost rho_n' alpha rho_p X: not equal and opposite, an
+        // energy error alpha X dt (Gamma_ion rho_n - Gamma_rec rho_p)(rho_p + rho_n) (0.3% of the kinetic energy
+        // removed at the n-level sheet). Divide them by the masses after the update instead (exact).
+        {
+            const SAMS::T_dataType ionf = plasma_source.gm_ion(ix,iy,iz)*dataNeutral.rho(ix,iy,iz);
+            const SAMS::T_dataType recf = plasma_source.gm_rec(ix,iy,iz)*data.rho(ix,iy,iz);
+            plasma_source.source_energy(ix,iy,iz)   *= data.rho(ix,iy,iz)/(data.rho(ix,iy,iz) + sdt*(ionf - recf));
+            plasma_source.source_energy_n(ix,iy,iz) *= dataNeutral.rho(ix,iy,iz)/(dataNeutral.rho(ix,iy,iz) + sdt*(recf - ionf));
+        }
+
         // Frictional heating of the exchanged mass, 1/2 Gamma |v_D|^2 (eqs. 3 and 7). With vertex_frictional_heating
         // it is returned exactly at the vertices instead (apply_two_fluid_source), so it is not added here.
         if (!vfh) {
-        plasma_source.source_energy(ix,iy,iz)+=plasma_source.gm_ion(ix,iy,iz)*dataNeutral.rho(ix,iy,iz)*\
-                        0.5*vd2 \
-                        /data.rho(ix,iy,iz);
-        plasma_source.source_energy_n(ix,iy,iz)+=plasma_source.gm_rec(ix,iy,iz)*data.rho(ix,iy,iz)*\
-                        0.5*vd2\
-                        /dataNeutral.rho(ix,iy,iz);
+        const SAMS::T_dataType ionf = plasma_source.gm_ion(ix,iy,iz)*dataNeutral.rho(ix,iy,iz);
+        const SAMS::T_dataType recf = plasma_source.gm_rec(ix,iy,iz)*data.rho(ix,iy,iz);
+        plasma_source.source_energy(ix,iy,iz)+=ionf*0.5*vd2/(data.rho(ix,iy,iz) + sdt*(ionf - recf));
+        plasma_source.source_energy_n(ix,iy,iz)+=recf*0.5*vd2/(dataNeutral.rho(ix,iy,iz) + sdt*(recf - ionf));
         }
         
         // Thermal energy exchanged by ionisation/recombination (Snow & Hillier 2021, eqs. 3 and 7),
