@@ -10,14 +10,20 @@
 # Environment overrides: TEND (default 100), DTOUT (default 10), COL (alpha0, default 1.0),
 #   FLAG_IR (default 0: collisions only; 3: empirical ionisation/recombination, Snow & Hillier 2021),
 #   FLAG_IR_TYPE (with FLAG_IR=3: 0 = with the ionisation potential loss and background heating (IRIP),
-#   1 = the same exchange terms without them (IR); default 0).
+#   1 = the same exchange terms without them (IR); default 0). FLAG_IR=4: the n-level model (PIP khinvel ad22160 or
+#   later has the corrected collisional rates); with it FLAG_IR_TYPE=0 includes the level energy terms.
+#   N_NORM (n_norm: the reference ELECTRON density; m^-3 for the n-level model, but cm^-3 for the empirical
+#   rates (PIP multiplies by 1e6 there); default: leave setting.txt's), FLAG_RAD (default 0: no radiative rates),
+#   FLAG_PHOTO (flag_photo_heat, default 0), NLEVELS (nlevels, bound levels of the n-level model: 5; default: leave).
 set -euo pipefail
 SRC=$(cd "$1" && pwd); XH=$2; IX=$3; NAME=$4; ORDER=${5:-1}; NP=${6:-1}
 TEND=${TEND:-100.0}; DTOUT=${DTOUT:-10.0}; COL=${COL:-1.0}; FLAG_IR=${FLAG_IR:-0}; FLAG_IR_TYPE=${FLAG_IR_TYPE:-0}
+N_NORM=${N_NORM:-}; FLAG_RAD=${FLAG_RAD:-0}; FLAG_PHOTO=${FLAG_PHOTO:-0}; NLEVELS=${NLEVELS:-}
 D=$(pwd)/pip_$NAME
 rm -rf "$D"; mkdir -p "$D"
 cp "$SRC"/*.f90 "$SRC"/Makefile "$SRC"/setting.txt "$D"/
 cp "$SRC"/*.txt "$SRC"/*.hdf5 "$D"/ 2>/dev/null || true
+[ -d "$SRC"/expintcalc ] && cp -r "$SRC"/expintcalc "$D"/   # exponential-integral tables of the n-level model
 cd "$D"
 # --- shock_tube_ion.f90: half domain [0, x_half], sharp sheet
 sed -i -E 's/^( *logical,parameter *:: *half_domain *= *)\.(true|false)\./\1.true./' shock_tube_ion.f90
@@ -33,10 +39,14 @@ sed -i -E "s/^[0-9.eEd+-]+:tend;.*/${TEND}:tend; end time/" setting.txt
 sed -i -E "s/^[0-9]+:flag_IR;.*/${FLAG_IR}:flag_IR; 0 = collisions only, 3 = empirical rates (Snow \& Hillier 2021)/" setting.txt
 sed -i -E "s/^[0-9]+:flag_IR_type;.*/${FLAG_IR_TYPE}:flag_IR_type; 0 = with ionisation potential loss (IRIP), 1 = without (IR)/" setting.txt
 sed -i -E "s/^[0-9]+:flag_col;.*/2:flag_col; alpha0*sqrt((Tn+Tp)\/2\/Tinit), Alfven units/" setting.txt
+sed -i -E "s/^[0-9]+:flag_rad;/${FLAG_RAD}:flag_rad;/" setting.txt
+sed -i -E "s/^[0-9]+:flag_photo_heat;/${FLAG_PHOTO}:flag_photo_heat;/" setting.txt
+[ -n "$N_NORM" ] && sed -i -E "s/^[0-9.eEd+-]+ *:n_norm;/${N_NORM}  :n_norm;/" setting.txt
+[ -n "$NLEVELS" ] && sed -i -E "s/^[0-9]+:nlevels;/${NLEVELS}:nlevels;/" setting.txt
 sed -i -E "s/^[0-9.eEd+-]+ *:col;.*/${COL}:col; alpha0/" setting.txt
 sed -i -E "s/^[0-9]+:s_order;.*/${ORDER}:s_order;order of space for HLL branch (1, 2)/" setting.txt
 sed -i -E "s/^[0-9]+ +:mpi_x;.*/${NP}     :mpi_x;node number for x-direction/" setting.txt
-for k in ix dtout tend flag_IR flag_IR_type flag_col s_order mpi_x; do grep -E "^[^;]*:${k};" setting.txt; done
+for k in ix dtout tend flag_IR flag_IR_type flag_col s_order mpi_x flag_rad flag_photo_heat n_norm nlevels; do grep -E "^[^;]*:${k};" setting.txt; done
 grep -E ":col;" setting.txt
 # --- build (serial make: the Fortran modules must be compiled in order) and run
 make FC=h5pfc > build.log 2>&1 || { tail -20 build.log; exit 1; }
