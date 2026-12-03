@@ -4,6 +4,10 @@
 #   coll   thermal collisions only
 #   ir     collisions + ionisation/recombination, no ionisation potential (PIP flag_IR = 3, flag_IR_type = 1)
 #   irip   collisions + ionisation/recombination + ionisation potential loss (PIP flag_IR = 3, flag_IR_type = 0)
+# and the n-level hydrogen model (5 levels + continuum, n0 = 1e16 cm^-3, level energy terms on; need NetCDF):
+#   nl     collisional rates only (PIP flag_IR = 4, flag_IR_type = 0, flag_rad = 0: the case compared with PIP)
+#   nlrad  collisional and radiative rates
+# (default: coll ir irip; name the n-level cases, e.g. 'hpc/long_runs.sh build nl nlrad')
 #
 #   hpc/long_runs.sh build              build the three executables (login node, ~5 min each, one after another)
 #   hpc/long_runs.sh submit [case ...]  create the run directories and submit (default: all three)
@@ -28,7 +32,8 @@ CKPT_DT=${CKPT_DT:-100}
 NODES=${NODES:-1}
 X_HALF=${X_HALF:-10000}; NX=${NX:-100000}; T_END=${T_END:-10000}; DTS=${DTS:-100}
 TAG=a1_L${X_HALF%.*}_dx$(python3 -c "print(f'{2*$X_HALF/$NX:g}'.replace('.',''))")
-CASES="coll ir irip"
+CASES="coll ir irip"            # default for build, submit and run
+ALL_CASES="coll ir irip nl nlrad"
 
 if command -v sbatch > /dev/null 2>&1; then DEFAULT_ENV=$SAMS_ROOT/hpc/env_dial3.sh; else DEFAULT_ENV=$SAMS_ROOT/hpc/env_local.sh; fi
 source "${ENV_FILE:-$DEFAULT_ENV}" > /dev/null
@@ -37,7 +42,9 @@ case_env() {   # build switches of each case
         coll) echo "IR=off" ;;
         ir)   echo "IR=on IPOT=off" ;;
         irip) echo "IR=on IPOT=on" ;;
-        *) echo "unknown case '$1' (coll, ir, irip)" >&2; exit 1 ;;
+        nl)    echo "IR=on IPOT=on NLEVEL=on NLEVEL_RAD=off USE_NETCDF=ON" ;;
+        nlrad) echo "IR=on IPOT=on NLEVEL=on NLEVEL_RAD=on USE_NETCDF=ON" ;;
+        *) echo "unknown case '$1' (coll, ir, irip, nl, nlrad)" >&2; exit 1 ;;
     esac
 }
 exe() { echo "$BIN/sams_long_$1_$TAG"; }
@@ -86,7 +93,7 @@ run)
         echo "   $c: started on $RANKS ranks in $d (pid $(cat "$d/pid"), log run.log)"
     done ;;
 status)
-    for c in $CASES; do
+    for c in $ALL_CASES; do
         d=$(rundir $c); echo "== $c: $d"
         [ -d "$d" ] || { echo "   not started"; continue; }
         [ -f "$d/checkpoint/checkpoint_info.txt" ] && sed 's/^/   /' "$d/checkpoint/checkpoint_info.txt" | grep -E "time|step|status"

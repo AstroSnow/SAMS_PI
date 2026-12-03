@@ -167,7 +167,22 @@ RANKS=64 hpc/long_runs.sh run            # coll, ir and irip side by side, 64 ra
 hpc/long_runs.sh status                  # time, step and status of each run
 ```
 
-- **Requirements:** a C++20 compiler (GCC 12 or newer) behind `mpicxx`, any MPI, HDF5, CMake, pkg-config and python3. NetCDF and PETSc are not needed.
+The n-level cases (`nl`: collisional rates only, the case compared with PIP; `nlrad`: with the radiative rates) are
+named explicitly and need NetCDF:
+
+```bash
+git pull                                 # the n-level fixes of d1cad24 or later
+export SAMS_SCRATCH=$HOME/SAMS/TwoFluidWIP/SAMS_testdata   # where the run directories go (tonkotsu)
+source hpc/env_local.sh                  # notes if NetCDF is missing
+hpc/long_runs.sh build nl nlrad
+RANKS=64 hpc/long_runs.sh run nl nlrad   # -> $SAMS_SCRATCH/long_{nl,nlrad}_a1_L10000_dx02/
+hpc/long_runs.sh status                  # (with the same SAMS_SCRATCH set)
+```
+
+Each run directory holds `run.log`, `checkpoint/`, `sams` (its own copy of the executable) and the snapshots in
+`SAMS_testdata/diagnostics_NNNNN_rank*.h5`.
+
+- **Requirements:** a C++20 compiler (GCC 12 or newer) behind `mpicxx`, any MPI, HDF5, CMake, pkg-config and python3. PETSc is not needed; NetCDF (C library and `netcdf.h`, e.g. `libnetcdf-dev`) only for the n-level cases.
 - **Choosing `RANKS`:** use physical cores, not hyperthreads. A 384-thread machine is probably 192 cores, so 3 × 64.
 - **Expected length:** at this workstation's per-core speed, about 2.2 days for `coll` and `irip` and about 3 days for `ir`, whose time step shrinks late in the run. A newer CPU should be faster.
 - **Checkpoints and restarts:**
@@ -196,7 +211,7 @@ A checkpoint is one file per rank holding every registered array, including ghos
 - **`build_sams.sh: ... cannot compile C++20`:** check that `env_dial3.sh` loaded a GCC 10–12 module and that `mpicxx --version` shows that GCC.
 - **`unexpected version of PMIx`:** `env_dial3.sh` didn't find the PMIx 3 library (it prints a warning). Check `/cm/shared/apps/cm-pmix3/`.
 - **CMake can't find HDF5:** check `HDF5_DIR` in `env_dial3.sh`, and that `h5pcc` is on `PATH`.
-- **`implicit=true needs the PETSc source solver` / `ion_rec_nlevel needs the atomic rate tables`:** this build has no PETSc / NetCDF (the defaults). Neither is used by the collisions-only runs.
+- **`implicit=true needs the PETSc source solver` / `ion_rec_nlevel needs the atomic rate tables`:** this build has no PETSc / NetCDF (the defaults). Neither is used by the collisions-only runs; the n-level cases (`nl`, `nlrad`) build with `USE_NETCDF=ON` and need NetCDF installed.
 - **`restart files were written by N ranks, but this run has M`:** the job's rank count changed. Use the original `--nodes` and `--ntasks-per-node`.
 - **`variable ... has ... bytes here but ... in the restart file`:** the executable doesn't match the one that wrote the checkpoint (different grid). Use the `./sams` copy in the run directory.
 - **`cannot open restart file ...`:** the checkpoint directory is missing or incomplete. The previous checkpoint is kept as `*.prev`. Rename those files to `ckpt_rank*.bin` to fall back to it.
