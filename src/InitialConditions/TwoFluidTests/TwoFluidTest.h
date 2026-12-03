@@ -82,6 +82,7 @@ namespace examples
             // electron density n0, and there is no ionisation potential (not yet in the n-level model).
             bool nlevel = false;
             bool nlevel_subcycle = true;       // false: one explicit step per source step (time step limited)
+            bool nlevel_local_implicit = true; // backward Euler populations in each cell (overrides nlevel_subcycle)
             bool nlevel_test_advection = false;// test: populations only advected, no ionisation/recombination
             bool nlevel_balance_heating = false;// n-level with ionisation_potential: A_heat = initial loss per cell
             bool nlevel_radiation = true;      // n-level: radiative rates of the T_rad field (false: collisions only)

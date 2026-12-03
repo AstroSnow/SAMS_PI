@@ -18,7 +18,8 @@
 #   Physics   IR [off] (ionisation/recombination)  IPOT [on] (ionisation potential loss, with IR)
 #             NLEVEL [off] (with IR: n-level hydrogen rates instead of the empirical ones; needs USE_NETCDF=ON)
 #             N0 [1.0e16] (reference electron number density in cm^-3, n-level rates)
-#             NLEVEL_SUB [on] (sub-cycled population update; off: one explicit step, time step limited)
+#             NLEVEL_IMPL [on] (backward Euler population update in each cell; off: NLEVEL_SUB decides)
+#             NLEVEL_SUB [on] (with NLEVEL_IMPL=off: sub-cycled explicit update; off: one explicit step, time step limited)
 #             NLEVEL_ADVTEST [off] (test: populations only advected, no ionisation/recombination)
 #             NLEVEL_RAD [on] (n-level radiative rates; off: collisional rates only)
 #             NLEVEL_BALANCE [off] (n-level with IPOT: constant heating balancing the initial loss per cell)
@@ -63,6 +64,7 @@ edit(H, [("SAMS::T_dataType t_end = 100.0;", f"SAMS::T_dataType t_end = {e('T_EN
          ("bool nlevel = false;", f"bool nlevel = {tf(on('NLEVEL', 'off'))};"),
          ("SAMS::T_dataType n0 = 1.0e16;", f"SAMS::T_dataType n0 = {e('N0', '1.0e16')};"),
          ("bool nlevel_subcycle = true;", f"bool nlevel_subcycle = {tf(on('NLEVEL_SUB'))};"),
+         ("bool nlevel_local_implicit = true;", f"bool nlevel_local_implicit = {tf(on('NLEVEL_IMPL'))};"),
          ("bool nlevel_test_advection = false;", f"bool nlevel_test_advection = {tf(on('NLEVEL_ADVTEST', 'off'))};"),
          ("bool nlevel_balance_heating = false;", f"bool nlevel_balance_heating = {tf(on('NLEVEL_BALANCE', 'off'))};"),
          ("bool nlevel_radiation = true;", f"bool nlevel_radiation = {tf(on('NLEVEL_RAD'))};")])
@@ -129,7 +131,7 @@ mkdir -p "$(dirname "$out")"
 cp "$BUILD_DIR/sams" "$out"
 {
     echo "built $(date -u +%Y-%m-%dT%H:%M:%SZ) from $VERSION"
-    for k in ALPHA0 X_HALF NX HALF T_END DTS RKE_P RKE_N RME VFH VISC1 VISC2 IR IPOT NLEVEL N0 NLEVEL_SUB NLEVEL_ADVTEST NLEVEL_BALANCE NLEVEL_RAD IMPLICIT CHECK_SE CHECK_SE_EVERY USE_PETSC USE_NETCDF CMAKE_EXTRA; do
+    for k in ALPHA0 X_HALF NX HALF T_END DTS RKE_P RKE_N RME VFH VISC1 VISC2 IR IPOT NLEVEL N0 NLEVEL_SUB NLEVEL_IMPL NLEVEL_ADVTEST NLEVEL_BALANCE NLEVEL_RAD IMPLICIT CHECK_SE CHECK_SE_EVERY USE_PETSC USE_NETCDF CMAKE_EXTRA; do
         echo "$k=${!k-default}"
     done
 } > "$out.config"

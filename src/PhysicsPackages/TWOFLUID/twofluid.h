@@ -61,6 +61,9 @@ namespace TWOFLUID
         LARE::volumeArray source_v_x_col, source_v_y_col, source_v_z_col;
         LARE::volumeArray source_v_x_n_col, source_v_y_n_col, source_v_z_n_col;
         LARE::volumeArray source_energy_n; // energy source term
+        // The backward Euler part of source_energy and source_energy_n (the thermal energy carried by the ionised
+        // and recombined mass, get_ion_rec_source_terms): stable for any step, so set_dt_collisional leaves it out
+        LARE::volumeArray source_energy_exch, source_energy_n_exch;
         LARE::volumeArray source_kinetic_energy_n; // kinetic energy source term (for diagnostics only)
         
         LARE::volumeArray gm_ion; //ionisation rate
@@ -88,6 +91,9 @@ namespace TWOFLUID
         // In every case Gamma_ion of the fluids for the step is set so that the plasma mass change equals that
         // of the populations: Gamma_ion = (dN_ion/dt + Gamma_rec rho_p)/rho_n.
         bool nlevel_subcycle = true;
+        // nlevel_local_implicit (default, takes precedence over nlevel_subcycle): one backward Euler step of the 6-state
+        // system in each cell, stable for any stiffness (see advance_level_populations)
+        bool nlevel_local_implicit = true;
         // test of the level remap only: no ionisation/recombination exchange and no population update, so the
         // fractions are only carried with the neutrals (uniform fractions must stay uniform to round-off)
         bool nlevel_test_advection = false;
@@ -228,6 +234,11 @@ namespace TWOFLUID
         // flips from stage to stage shows a mode that one operator creates and the next one reverses.
         // Debugging aid: host-side loops, 1D problems (uses iy = iz = 1).
         bool noise_check=true;
+        // nan_check: at every stage of every step, stop the run (all ranks) as soon as a density, specific
+        // energy or velocity of either fluid is not finite, or a density or specific energy is not positive,
+        // reporting the stage and the first bad cell.
+        // Without it a NaN state ran on silently (the time step is then not limited) to the end time.
+        bool nan_check=true;
         double noise_check_from=0.0;
         double noise_check_to=0.0;
         bool symmetry_by_odd=false;   // set by the problem: true = current sheet (B_y odd, v_y even); false =
@@ -417,6 +428,10 @@ namespace TWOFLUID
 	                    LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral,
 	                    data_two_fluid_source &plasma_source, long long step, double time, const char *stage);
 	    int noise_decade_reported = -13;
+	    // See data_two_fluid_source::nan_check. Defined in TwoFluid.cpp.
+	    void nanCheck(LARE::LARE3DST<T_EOS>::simulationData &data,
+	                  LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral,
+	                  data_two_fluid_source &plasma_source, long long step, double time, const char *stage);
 	    int symmetry_decade_reported = -17;   // highest power of ten already reported
 
 	    void watchState(LARE::LARE3DST<T_EOS>::simulationData &data,
@@ -521,11 +536,12 @@ namespace TWOFLUID
                 }
                 get_two_fluid_source(data,dataNeutral,plasma_source);
                 if (plasma_source.symmetry_check) { symmetryCheck(data,dataNeutral,plasma_source,0,0.0,"initial condition",false); }
-                if (plasma_source.noise_check) { noiseCheck(data,dataNeutral,plasma_source,0,0.0,"initial condition"); }
+                if (plasma_source.noise_check) { noiseCheck(data,dataNeutral,plasma_source,0,0.0,"initial condition"); } if (plasma_source.nan_check) { nanCheck(data,dataNeutral,plasma_source,0,0.0,"initial condition"); }
             }
             
             void getVariables(data_two_fluid_source &plasma_source,oldData &oldData, SAMS::harness &harness){
                 harness_ptr = &harness; // for refreshSourceGhosts()
+                source_ptr = &plasma_source; // for the checkpoint (substep_dt)
                 allocate(plasma_source, harness);
                 if (plasma_source.ion_rec_nlevel) {
                     auto &varRegistry = harness.variableRegistry;
@@ -547,7 +563,7 @@ namespace TWOFLUID
             void applySourceTermsStart(LARE::LARE3DST<T_EOS>::simulationData &data,LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral, data_two_fluid_source &plasma_source,oldData &oldData,SAMS::timeState &timeData){
                 if (plasma_source.debug_twofluid_steps) {printf("applySourceTermsStart start \n");}
                 if (plasma_source.symmetry_check) { symmetryCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"start of step",true); }
-                if (plasma_source.noise_check) { noiseCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"start of step"); }
+                if (plasma_source.noise_check) { noiseCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"start of step"); } if (plasma_source.nan_check) { nanCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"start of step"); }
                 if (plasma_source.watch_state) { watchState(data,dataNeutral,plasma_source,"before the first source half-step",timeData.time,false); }
                 if (plasma_source.check_conservation) {copyState(data, dataNeutral, oldData);};
                 if (plasma_source.check_source) {checkSourceConservation(data,dataNeutral,plasma_source);};
@@ -593,22 +609,22 @@ namespace TWOFLUID
             // after the corresponding LARE stage has been done for both fluids.
             void afterSourceTermsStart(LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral, data_two_fluid_source &plasma_source, SAMS::timeState &timeData){
                 if (plasma_source.symmetry_check) { symmetryCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after source half-step 1 and re-prepare",true); }
-                if (plasma_source.noise_check) { noiseCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after source half-step 1 and re-prepare"); }
+                if (plasma_source.noise_check) { noiseCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after source half-step 1 and re-prepare"); } if (plasma_source.nan_check) { nanCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after source half-step 1 and re-prepare"); }
             }
             void startOfTimestep(LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral, data_two_fluid_source &plasma_source, SAMS::timeState &timeData){
                 if (plasma_source.symmetry_check) { symmetryCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after predictor",false); }
-                if (plasma_source.noise_check) { noiseCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after predictor"); }
+                if (plasma_source.noise_check) { noiseCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after predictor"); } if (plasma_source.nan_check) { nanCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after predictor"); }
             }
             void halfTimestep(LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral, data_two_fluid_source &plasma_source, SAMS::timeState &timeData){
                 // after the Lagrangian step of both fluids, before their remap
                 if (plasma_source.ion_rec_nlevel) level_remap(data, dataNeutral, plasma_source, timeData);
                 if (plasma_source.symmetry_check) { symmetryCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after corrector",false); }
-                if (plasma_source.noise_check) { noiseCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after corrector"); }
+                if (plasma_source.noise_check) { noiseCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after corrector"); } if (plasma_source.nan_check) { nanCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after corrector"); }
             }
             void endOfTimestep(LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral, data_two_fluid_source &plasma_source, SAMS::timeState &timeData){
                 if (plasma_source.ion_rec_nlevel && plasma_source.nlevel_remap_check) level_remap_check(data, dataNeutral, plasma_source, timeData);
                 if (plasma_source.symmetry_check) { symmetryCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after remap",false); }
-                if (plasma_source.noise_check) { noiseCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after remap"); }
+                if (plasma_source.noise_check) { noiseCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after remap"); } if (plasma_source.nan_check) { nanCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after remap"); }
             }
             void afterEndOfTimestep(LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral, data_two_fluid_source &plasma_source,oldData &oldData,SAMS::timeState &timeData){
                 if (plasma_source.watch_state) { watchState(data,dataNeutral,plasma_source,"after the hydro step, before the second source half-step",timeData.time,false); }
@@ -642,16 +658,25 @@ namespace TWOFLUID
                 if (plasma_source.check_conservation) {checkConservation(data,dataNeutral,oldData);};
                 if (plasma_source.watch_state) { watchState(data,dataNeutral,plasma_source,"after the second source half-step",timeData.time,true); }
                 if (plasma_source.symmetry_check) { symmetryCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after source half-step 2",false); }
-                if (plasma_source.noise_check) { noiseCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after source half-step 2"); }
+                if (plasma_source.noise_check) { noiseCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after source half-step 2"); } if (plasma_source.nan_check) { nanCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after source half-step 2"); }
             };
 
-            // Restart files: the only state PIP keeps between steps outside registered variables is the
-            // previous time step (dt_max_growth limiter). The implicit solver's internal step is not saved.
+            // Restart files: the state PIP keeps between steps outside registered variables is the previous time
+            // step (dt_max_growth limiter) and the last source half-step (substep_dt). The sources evaluated at the
+            // start of a step, which set its time step, use substep_dt (the backward Euler ionisation/recombination
+            // exchange, which the time step limit leaves out, needs it > 0): without it a restart re-evaluated them
+            // as at t = 0 and its time step dropped to the stiff exchange rate. The implicit solver's internal step
+            // is not saved.
+            data_two_fluid_source *source_ptr = nullptr;
             void saveCheckpoint(SAMS::checkpointState &cs){
                 cs.setReal("PIP/dt_previous", static_cast<double>(dt_previous));
+                if (source_ptr) cs.setReal("PIP/substep_dt", static_cast<double>(source_ptr->substep_dt));
             }
             void loadCheckpoint(const SAMS::checkpointState &cs){
                 dt_previous = static_cast<SAMS::T_dataType>(cs.getReal("PIP/dt_previous"));
+                // (absent in checkpoints written before it was saved)
+                if (source_ptr && cs.hasReal("PIP/substep_dt"))
+                    source_ptr->substep_dt = static_cast<SAMS::T_dataType>(cs.getReal("PIP/substep_dt"));
             }
 
             void calculateTimestep(SAMS::timeState &timeData,LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral, data_two_fluid_source &plasma_source){

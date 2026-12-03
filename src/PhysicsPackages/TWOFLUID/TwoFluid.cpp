@@ -103,6 +103,9 @@ namespace TWOFLUID
 //        debug_rates(plasma_source,"after energy");        
 
         varRegistry.registerVariable<T_dataType>("PIPSource/energy_n", pw::arrayTags::accelerated, SAMS::dimension("X", ghosts), SAMS::dimension("Y", ghosts), SAMS::dimension("Z", ghosts));
+        // backward Euler part of the energy sources (registered: the time step after a restart uses it)
+        varRegistry.registerVariable<T_dataType>("PIPSource/energy_exch", pw::arrayTags::accelerated, SAMS::dimension("X", ghosts), SAMS::dimension("Y", ghosts), SAMS::dimension("Z", ghosts));
+        varRegistry.registerVariable<T_dataType>("PIPSource/energy_n_exch", pw::arrayTags::accelerated, SAMS::dimension("X", ghosts), SAMS::dimension("Y", ghosts), SAMS::dimension("Z", ghosts));
 
         varRegistry.registerVariable<T_dataType>("PIPSource/vx", pw::arrayTags::accelerated, SAMS::dimension("X", ghosts, SAMS::staggerType::HALF_CELL), SAMS::dimension("Y", ghosts, SAMS::staggerType::HALF_CELL), SAMS::dimension("Z", ghosts, SAMS::staggerType::HALF_CELL));
         
@@ -199,6 +202,10 @@ namespace TWOFLUID
         pw::assign(plasma_source.source_energy, 0.0);
         varRegistry.fillPPArray("PIPSource/energy_n", plasma_source.source_energy_n);
         pw::assign(plasma_source.source_energy_n, 0.0);
+        varRegistry.fillPPArray("PIPSource/energy_exch", plasma_source.source_energy_exch);
+        pw::assign(plasma_source.source_energy_exch, 0.0);
+        varRegistry.fillPPArray("PIPSource/energy_n_exch", plasma_source.source_energy_n_exch);
+        pw::assign(plasma_source.source_energy_n_exch, 0.0);
         varRegistry.fillPPArray("PIPSource/vx", plasma_source.source_v_x);
         pw::assign(plasma_source.source_v_x, 0.0);
         varRegistry.fillPPArray("PIPSource/vx_n", plasma_source.source_v_x_n);
@@ -272,6 +279,8 @@ namespace TWOFLUID
         pw::assign(plasma_source.source_mass_n, 0.0);
         pw::assign(plasma_source.source_energy, 0.0);
         pw::assign(plasma_source.source_energy_n, 0.0);
+        pw::assign(plasma_source.source_energy_exch, 0.0);
+        pw::assign(plasma_source.source_energy_n_exch, 0.0);
         pw::assign(plasma_source.source_v_x, 0.0);
         pw::assign(plasma_source.source_v_x_n, 0.0);
         pw::assign(plasma_source.source_v_y, 0.0);
@@ -910,6 +919,8 @@ fprintf(stdout, "  radiative_excitation     (%d->%d) : %e\n",
     // exact conservative update (m' v' = m v + transfers, with m' = m + dt (ionisation - recombination)) and
     // cannot overshoot when a step ionises a large fraction of the plasma (e.g. the tenuous plasma at the
     // start of a run). With the old mass the update overshoots once dt*Gamma_ion*rho_n/rho_p nears 1.
+    // The exchange of momentum and thermal energy carried by the ionised and recombined mass is backward Euler
+    // (below), which stays stable when the gross fluxes exceed a fluid's mass in one step.
     // The implicit solver integrates the continuous equations, so it uses the instantaneous mass (sdt = 0).
     const SAMS::T_dataType sdt = plasma_source.implicit ? 0.0 : plasma_source.substep_dt;
     using Range = portableWrapper::Range;
@@ -930,18 +941,42 @@ fprintf(stdout, "  radiative_excitation     (%d->%d) : %e\n",
             rec_flux_vertex    += plasma_source.gm_rec(ix + a, iy + b, iz + c) * data.rho(ix + a, iy + b, iz + c);
         }
         rho_plasma_vertex *= 0.125; rho_neutral_vertex *= 0.125; ion_flux_vertex *= 0.125; rec_flux_vertex *= 0.125;
-        rho_plasma_vertex  += sdt*(ion_flux_vertex - rec_flux_vertex);   // mass after this update (explicit)
-        rho_neutral_vertex += sdt*(rec_flux_vertex - ion_flux_vertex);
         //Velocity source terms
         SAMS::T_dataType  v_D_x  =  data.vx(ix,iy,iz) - dataNeutral.vx(ix,iy,iz); //Drift velocity in the x-direction
         SAMS::T_dataType  v_D_y  =  data.vy(ix,iy,iz) - dataNeutral.vy(ix,iy,iz); //Drift velocity in the y-direction
         SAMS::T_dataType  v_D_z  =  data.vz(ix,iy,iz) - dataNeutral.vz(ix,iy,iz); //Drift velocity in the z-direction
-        plasma_source.source_v_x(ix,iy,iz) -= ion_flux_vertex*v_D_x/rho_plasma_vertex;
-        plasma_source.source_v_y(ix,iy,iz) -= ion_flux_vertex*v_D_y/rho_plasma_vertex;
-        plasma_source.source_v_z(ix,iy,iz) -= ion_flux_vertex*v_D_z/rho_plasma_vertex;
-        plasma_source.source_v_x_n(ix,iy,iz) += rec_flux_vertex*v_D_x/rho_neutral_vertex;
-        plasma_source.source_v_y_n(ix,iy,iz) += rec_flux_vertex*v_D_y/rho_neutral_vertex;
-        plasma_source.source_v_z_n(ix,iy,iz) += rec_flux_vertex*v_D_z/rho_neutral_vertex;
+        if (sdt > 0.0) {
+            // Explicit source step: backward Euler for the exchanged momentum. Each fluid loses mass at its NEW
+            // velocity and gains the other's at the other's new velocity:
+            //     (m_p + dt I) v_p' - dt I v_n' = m_p v_p,    -dt R v_p' + (m_n + dt R) v_n' = m_n v_n
+            // (I, R the ionisation and recombination mass fluxes, m the masses before the update). Momentum is
+            // conserved exactly, and the drift relaxes as v_D' = v_D / (1 + dt R/m_n + dt I/m_p), so the kinetic
+            // energy cannot rise. The explicit form (outflow at the OLD velocity) overshoots once dt I > m_n or
+            // dt R > m_p: near ionisation equilibrium in a near-vacuum neutral cell (dt Gamma_ion ~ 2 with a
+            // small NET mass change, which the time step limit does not see) it reversed the neutral drift and
+            // gave a negative frictional heat, which drove the neutral energy negative.
+            const SAMS::T_dataType mp = rho_plasma_vertex, mn = rho_neutral_vertex;
+            const SAMS::T_dataType dI = sdt*ion_flux_vertex, dR = sdt*rec_flux_vertex;
+            const SAMS::T_dataType det = mp*mn + mp*dR + mn*dI;
+            const SAMS::T_dataType vpx = data.vx(ix,iy,iz), vpy = data.vy(ix,iy,iz), vpz = data.vz(ix,iy,iz);
+            const SAMS::T_dataType vnx = dataNeutral.vx(ix,iy,iz), vny = dataNeutral.vy(ix,iy,iz), vnz = dataNeutral.vz(ix,iy,iz);
+            auto vp_new = [&](SAMS::T_dataType vp, SAMS::T_dataType vn) { return ((mn + dR)*mp*vp + dI*mn*vn)/det; };
+            auto vn_new = [&](SAMS::T_dataType vp, SAMS::T_dataType vn) { return ((mp + dI)*mn*vn + dR*mp*vp)/det; };
+            plasma_source.source_v_x(ix,iy,iz)   += (vp_new(vpx, vnx) - vpx)/sdt;
+            plasma_source.source_v_y(ix,iy,iz)   += (vp_new(vpy, vny) - vpy)/sdt;
+            plasma_source.source_v_z(ix,iy,iz)   += (vp_new(vpz, vnz) - vpz)/sdt;
+            plasma_source.source_v_x_n(ix,iy,iz) += (vn_new(vpx, vnx) - vnx)/sdt;
+            plasma_source.source_v_y_n(ix,iy,iz) += (vn_new(vpy, vny) - vny)/sdt;
+            plasma_source.source_v_z_n(ix,iy,iz) += (vn_new(vpz, vnz) - vnz)/sdt;
+        } else {
+            // implicit solver: the continuous equations with the instantaneous masses
+            plasma_source.source_v_x(ix,iy,iz) -= ion_flux_vertex*v_D_x/rho_plasma_vertex;
+            plasma_source.source_v_y(ix,iy,iz) -= ion_flux_vertex*v_D_y/rho_plasma_vertex;
+            plasma_source.source_v_z(ix,iy,iz) -= ion_flux_vertex*v_D_z/rho_plasma_vertex;
+            plasma_source.source_v_x_n(ix,iy,iz) += rec_flux_vertex*v_D_x/rho_neutral_vertex;
+            plasma_source.source_v_y_n(ix,iy,iz) += rec_flux_vertex*v_D_y/rho_neutral_vertex;
+            plasma_source.source_v_z_n(ix,iy,iz) += rec_flux_vertex*v_D_z/rho_neutral_vertex;
+        }
         //Get velocity at cell centres
         SAMS::T_dataType  vx_centre=  (data.vx(ix  , iy  , iz  ) + 
                                         data.vx(ix-1, iy  , iz  ) + 
@@ -1062,8 +1097,35 @@ fprintf(stdout, "  radiative_excitation     (%d->%d) : %e\n",
         const SAMS::T_dataType rec_flux = plasma_source.gm_rec(ix,iy,iz)*data.rho(ix,iy,iz);        // mass rate plasma -> neutral
         const SAMS::T_dataType rho_p_new = data.rho(ix,iy,iz) + sdt*(ion_flux - rec_flux);           // masses after this update
         const SAMS::T_dataType rho_n_new = dataNeutral.rho(ix,iy,iz) + sdt*(rec_flux - ion_flux);
-        plasma_source.source_energy(ix,iy,iz)   += (ion_flux*(eps_n - eps_p) + 0.5*rec_flux*eps_p)/rho_p_new;
-        plasma_source.source_energy_n(ix,iy,iz) += rec_flux*(0.5*eps_p - eps_n)/rho_n_new;
+        if (sdt > 0.0) {
+            // Explicit source step: backward Euler, as for the velocities. In energy density, with the exchanged
+            // mass carrying the NEW specific energies,
+            //     rho_p' eps_p' = rho_p eps_p + dt I eps_n' - dt R eps_p'/2,  rho_n' eps_n' = rho_n eps_n - dt I eps_n' + dt R eps_p'/2,
+            // i.e. (rho_p' + dt R/2) eps_p' - dt I eps_n' = rho_p eps_p and -dt R/2 eps_p' + (rho_n' + dt I) eps_n' = rho_n eps_n.
+            // The matrix has positive diagonal, non-positive off-diagonal entries and column sums rho_p', rho_n' > 0,
+            // so eps' >= 0 for any dt, and the thermal energy is conserved exactly. The explicit form overshoots
+            // the relaxation of eps_n towards eps_p/2 once dt R > rho_n'.
+            // It acts on the state AFTER the explicit sources so far (collisional thermal exchange and friction,
+            // source_energy*, as energy densities rho' dt S): the right-hand sides are rho eps + rho' dt S. Both
+            // computed from the same state and added, they overshot in a near-vacuum neutral cell (the exchange
+            // alone brought eps_n to eps_p/2, the collisional exchange then took as much again: eps_n < 0).
+            // The explicit part keeps rho eps + rho' dt S >= 0 under the time step limit, so eps' >= 0; the
+            // collisional parts cancel between the fluids, so the energy is still conserved exactly.
+            const SAMS::T_dataType dI = sdt*ion_flux, dR = sdt*rec_flux;
+            const SAMS::T_dataType a11 = rho_p_new + 0.5*dR, a22 = rho_n_new + dI;
+            const SAMS::T_dataType det = a11*a22 - 0.5*dI*dR;
+            const SAMS::T_dataType sp = plasma_source.source_energy(ix,iy,iz), sn = plasma_source.source_energy_n(ix,iy,iz);
+            const SAMS::T_dataType bp = data.rho(ix,iy,iz)*eps_p + rho_p_new*sdt*sp, bn = dataNeutral.rho(ix,iy,iz)*eps_n + rho_n_new*sdt*sn;
+            const SAMS::T_dataType eps_p_new = (a22*bp + dI*bn)/det;
+            const SAMS::T_dataType eps_n_new = (a11*bn + 0.5*dR*bp)/det;
+            plasma_source.source_energy_exch(ix,iy,iz)   = (eps_p_new - eps_p)/sdt - sp;
+            plasma_source.source_energy_n_exch(ix,iy,iz) = (eps_n_new - eps_n)/sdt - sn;
+            plasma_source.source_energy(ix,iy,iz)   += plasma_source.source_energy_exch(ix,iy,iz);
+            plasma_source.source_energy_n(ix,iy,iz) += plasma_source.source_energy_n_exch(ix,iy,iz);
+        } else {
+            plasma_source.source_energy(ix,iy,iz)   += (ion_flux*(eps_n - eps_p) + 0.5*rec_flux*eps_p)/rho_p_new;
+            plasma_source.source_energy_n(ix,iy,iz) += rec_flux*(0.5*eps_p - eps_n)/rho_n_new;
+        }
 
         // Ionisation potential and arbitrary heating (eq. 7: -phi_I + A_heat in the plasma energy
         // equation). ion_loss = -phi_I and ion_heating = A_heat are energy DENSITY rates and do not
@@ -1125,18 +1187,25 @@ void PIP<T_EOS>::set_dt_collisional(LARE::LARE3DST<T_EOS>::simulationData &data,
         }, maxOp, SAMS::T_dataType(0.0), Range(0, data.nx), Range(0, data.ny), Range(0, data.nz));
     }
 
-    // Mass and energy exchange, at the interior cells
+    // Mass and energy exchange, at the interior cells. Left out, as stable for any step:
+    //   - the mass exchange of the n-level model with nlevel_local_implicit: the masses after the step are the
+    //     backward Euler populations (rho_p' = N_ion, rho_n' = sum of the bound N >= 0; advance_level_populations);
+    //   - the thermal energy carried by the ionised and recombined mass (backward Euler, source_energy*_exch).
+    // These rates grow as Gamma_ion (exponentially with the temperature) where the last neutrals of a hot,
+    // ionised region go: limiting by them held dt at ~1/Gamma_ion in the low-density sheet.
+    const bool mass_implicit = plasma_source.ion_rec_nlevel && plasma_source.nlevel_local_implicit;
     const SAMS::T_dataType cell_rate = portableWrapper::applyReduction(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
-        const SAMS::T_dataType mass_rate = std::max(std::abs(plasma_source.source_mass(ix,iy,iz))/data.rho(ix,iy,iz),
+        const SAMS::T_dataType mass_rate = mass_implicit ? 0.0 : std::max(std::abs(plasma_source.source_mass(ix,iy,iz))/data.rho(ix,iy,iz),
                                                     std::abs(plasma_source.source_mass_n(ix,iy,iz))/dataNeutral.rho(ix,iy,iz));
-        const SAMS::T_dataType energy_rate = std::max(std::abs(plasma_source.source_energy(ix,iy,iz))/data.energy_ion(ix,iy,iz),
-                                                      std::abs(plasma_source.source_energy_n(ix,iy,iz))/dataNeutral.energy(ix,iy,iz));
+        const SAMS::T_dataType energy_rate = std::max(
+            std::abs(plasma_source.source_energy(ix,iy,iz) - plasma_source.source_energy_exch(ix,iy,iz))/data.energy_ion(ix,iy,iz),
+            std::abs(plasma_source.source_energy_n(ix,iy,iz) - plasma_source.source_energy_n_exch(ix,iy,iz))/dataNeutral.energy(ix,iy,iz));
         return std::max(mass_rate, energy_rate);
     }, maxOp, SAMS::T_dataType(0.0), Range(1, data.nx), Range(1, data.ny), Range(1, data.nz));
 
     // n-level populations advanced in one explicit step: the fastest population rate limits the step too
     SAMS::T_dataType population_rate = 0.0;
-    if (plasma_source.ion_rec_nlevel && !plasma_source.nlevel_subcycle && !plasma_source.implicit) {
+    if (plasma_source.ion_rec_nlevel && !plasma_source.nlevel_subcycle && !plasma_source.nlevel_local_implicit && !plasma_source.implicit) {
         auto rates = plasma_source.level_rates;
         population_rate = portableWrapper::applyReduction(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
             SAMS::T_dataType rmax = 0.0;
@@ -1222,8 +1291,13 @@ void PIP<T_EOS>::initialise_level_populations(LARE::LARE3DST<T_EOS>::simulationD
 * N_6 = rho_p; mass densities, as all levels have the hydrogen mass) over dt with the rates of the last
 * ion_rec_rates_nlevel (level_rates, simulation units, frozen over the step):
 *     dN_j/dt = sum_i N_i R_ij - N_j sum_k R_jk.
-* One explicit Euler step, or (nlevel_subcycle) n explicit sub-steps in each cell with h max_j(sum_k R_jk) <=
-* nlevel_subcycle_cfl. Explicit Euler with h R <= 1 keeps every N >= 0 and conserves sum N exactly.
+* nlevel_local_implicit (default): one backward Euler step in each cell, (I - dt M) N_new = N_old (6 x 6, Gaussian
+* elimination with partial pivoting): stable for any stiffness and cost (the exchanges between excited levels are up
+* to ~1e7 times faster than recombination at low density, where explicit sub-steps ran out), positive (I - dt M is
+* an M-matrix), conserving sum N; the energy over the step is dt sum q_i N_i,new, which with the populations' change
+* conserves thermal plus stored energy exactly.
+* Otherwise one explicit Euler step, or (nlevel_subcycle) n explicit sub-steps in each cell with
+* h max_j(sum_k R_jk) <= nlevel_subcycle_cfl. Explicit Euler with h R <= 1 keeps every N >= 0 and conserves sum N.
 * The fluids then exchange the same plasma mass: Gamma_ion = (dN_6/dt + Gamma_rec rho_p)/rho_n (in a single
 * explicit step this is exactly sum_l f_l R_l6). The new fractions are f_l = N_l / sum_bound N.
 */
@@ -1233,6 +1307,7 @@ void PIP<T_EOS>::advance_level_populations(LARE::LARE3DST<T_EOS>::simulationData
                                            data_two_fluid_source &ps, SAMS::T_dataType dt) {
     using Range = portableWrapper::Range;
     const bool subcycle = ps.nlevel_subcycle;
+    const bool local_implicit = ps.nlevel_local_implicit;
     const double cfl = ps.nlevel_subcycle_cfl;
     const int nmax = ps.nlevel_max_subcycles;
     auto pops = ps.level_populations;
@@ -1257,10 +1332,34 @@ void PIP<T_EOS>::advance_level_populations(LARE::LARE3DST<T_EOS>::simulationData
         double rmax = 0.0;
         for (int i = 1; i <= ION; ++i) rmax = std::max(rmax, out[i]);
         long long n = 1;
-        if (subcycle) n = static_cast<long long>(std::max(1.0, std::min(std::ceil(dt*rmax/cfl), static_cast<double>(nmax))));
+        if (subcycle && !local_implicit) n = static_cast<long long>(std::max(1.0, std::min(std::ceil(dt*rmax/cfl), static_cast<double>(nmax))));
         const double h = dt/static_cast<double>(n);
         double q[NS], energy_sum = 0.0;   // thermal energy gained over the step (with the same Euler steps)
         for (int i = 1; i <= ION; ++i) q[i] = energy ? heat(ix,iy,iz,i) : 0.0;
+        if (local_implicit) {
+            // backward Euler: sum_i [delta_ji (1 + dt out_j) - dt R_ij] N_i,new = N_j,old
+            double A[NS][NS + 1];
+            for (int j = 1; j <= ION; ++j) {
+                for (int i = 1; i <= ION; ++i) A[j][i] = (i == j) ? 1.0 + dt*out[j] : -dt*R[i][j];
+                A[j][NS] = N[j];
+            }
+            for (int c = 1; c <= ION; ++c) {
+                int p = c;
+                for (int r = c + 1; r <= ION; ++r) if (std::fabs(A[r][c]) > std::fabs(A[p][c])) p = r;
+                if (p != c) for (int k = 1; k <= NS; ++k) { const double t = A[c][k]; A[c][k] = A[p][k]; A[p][k] = t; }
+                for (int r = c + 1; r <= ION; ++r) {
+                    const double f = A[r][c]/A[c][c];
+                    for (int k = c; k <= NS; ++k) A[r][k] -= f*A[c][k];
+                }
+            }
+            for (int r = ION; r >= 1; --r) {
+                double s = A[r][NS];
+                for (int k = r + 1; k <= ION; ++k) s -= A[r][k]*N[k];
+                N[r] = std::max(s/A[r][r], 0.0);
+            }
+            if (energy) for (int i = 1; i <= ION; ++i) energy_sum += dt*q[i]*N[i];
+            n = 0;   // no explicit steps below
+        }
         for (long long s = 0; s < n; ++s) {
             if (energy) for (int i = 1; i <= ION; ++i) energy_sum += h*q[i]*N[i];
             double dN[NS];
@@ -1274,12 +1373,17 @@ void PIP<T_EOS>::advance_level_populations(LARE::LARE3DST<T_EOS>::simulationData
         double nb = 0.0;
         for (int l = 1; l <= NB; ++l) nb += N[l];
         if (nb > 0.0) for (int l = 1; l <= NB; ++l) pops(ix,iy,iz,l) = N[l]/nb;
-        if (rn > 0.0) gm_ion(ix,iy,iz) = std::max((N[ION] - rp)/dt + gm_rec(ix,iy,iz)*rp, 0.0)/rn;
+        // net = Gamma_ion rho_n - Gamma_rec rho_p, so that the cell masses after the step are exactly rho_p' = N_ion
+        // and rho_n' = sum of the bound N (>= 0). Where the step recombines more than the frozen Gamma_rec rho_p dt,
+        // Gamma_ion is raised; where less (Gamma_ion would be negative), Gamma_ion = 0 and Gamma_rec is lowered.
+        const double net = (N[ION] - rp)/dt;
+        if (rn > 0.0 && net + gm_rec(ix,iy,iz)*rp >= 0.0) gm_ion(ix,iy,iz) = (net + gm_rec(ix,iy,iz)*rp)/rn;
+        else { gm_ion(ix,iy,iz) = 0.0; if (rp > 0.0) gm_rec(ix,iy,iz) = std::max(-net, 0.0)/rp; }
         if (energy) ion_loss(ix,iy,iz) = energy_sum/dt;   // average energy density rate over the step
-        return static_cast<SAMS::T_dataType>(n);
+        return static_cast<SAMS::T_dataType>(local_implicit ? 1 : n);
     }, maxOp, SAMS::T_dataType(0.0), Range(-1, data.nx + 1), Range(-1, data.ny + 1), Range(-1, data.nz + 1));
     ps.nlevel_subcycles_max = std::max(ps.nlevel_subcycles_max, static_cast<double>(most));
-    if (subcycle && most >= nmax && !ps.nlevel_cap_warned) {
+    if (subcycle && !local_implicit && most >= nmax && !ps.nlevel_cap_warned) {
         ps.nlevel_cap_warned = true;
         printf("WARNING: n-level populations: %d sub-steps were not enough in some cells (h R > cfl there); "
                "raise nlevel_max_subcycles or use the implicit solver\n", nmax);
@@ -2581,6 +2685,62 @@ void PIP<T_EOS>::symmetryCheck(typename LARE::LARE3DST<T_EOS>::simulationData &d
 * and is ~0 for smooth curvature. Reported in absolute velocity units (largest |C| and its signed value at
 * the window start), so a nearly zero field cannot read as "noisy". Host-side loops: OpenMP builds.
 */
+/*
+* NaN check (data_two_fluid_source::nan_check): count the non-finite or non-positive densities and specific energies of both fluids
+* (cells 1..n) and velocities (vertices 0..n); if any rank has one, report the first on each such rank and stop.
+*/
+template<typename T_EOS>
+void PIP<T_EOS>::nanCheck(typename LARE::LARE3DST<T_EOS>::simulationData &data,
+                          typename LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral,
+                          data_two_fluid_source &plasma_source, long long step, double time, const char *stage) {
+    using Range = portableWrapper::Range;
+    auto sumOp = LAMBDA(SAMS::T_dataType &a, const SAMS::T_dataType &b) { a += b; };
+    auto bad = LAMBDA(SAMS::T_dataType v) -> SAMS::T_dataType { return std::isfinite(v) ? 0.0 : 1.0; };
+    auto badpos = LAMBDA(SAMS::T_dataType v) -> SAMS::T_dataType { return (std::isfinite(v) && v > 0.0) ? 0.0 : 1.0; };   // must be > 0
+    const SAMS::T_dataType nc = portableWrapper::applyReduction(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
+        return badpos(data.rho(ix,iy,iz)) + badpos(data.energy_ion(ix,iy,iz)) + badpos(dataNeutral.rho(ix,iy,iz)) + badpos(dataNeutral.energy(ix,iy,iz));
+    }, sumOp, SAMS::T_dataType(0.0), Range(1, data.nx), Range(1, data.ny), Range(1, data.nz));
+    const SAMS::T_dataType nv = portableWrapper::applyReduction(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
+        return bad(data.vx(ix,iy,iz)) + bad(data.vy(ix,iy,iz)) + bad(data.vz(ix,iy,iz))
+             + bad(dataNeutral.vx(ix,iy,iz)) + bad(dataNeutral.vy(ix,iy,iz)) + bad(dataNeutral.vz(ix,iy,iz));
+    }, sumOp, SAMS::T_dataType(0.0), Range(0, data.nx), Range(0, data.ny), Range(0, data.nz));
+    double local = static_cast<double>(nc + nv), total = local;
+#ifdef USE_MPI
+    if (harness_ptr) MPI_Allreduce(&local, &total, 1, MPI_DOUBLE, MPI_SUM, harness_ptr->MPIManager.getComm());
+#endif
+    if (total == 0.0) return;
+    if (local > 0.0) {   // host loop over this rank's cells: the first bad one
+        for (T_indexType iz = 1; iz <= data.nz; ++iz) for (T_indexType iy = 1; iy <= data.ny; ++iy) for (T_indexType ix = 0; ix <= data.nx; ++ix) {
+            const bool cbad = ix >= 1 && !(data.rho(ix,iy,iz) > 0.0 && data.energy_ion(ix,iy,iz) > 0.0 && dataNeutral.rho(ix,iy,iz) > 0.0
+                                           && dataNeutral.energy(ix,iy,iz) > 0.0 && std::isfinite(data.rho(ix,iy,iz)) && std::isfinite(data.energy_ion(ix,iy,iz))
+                                           && std::isfinite(dataNeutral.rho(ix,iy,iz)) && std::isfinite(dataNeutral.energy(ix,iy,iz)));
+            const bool vbad = !(std::isfinite(data.vx(ix,iy,iz)) && std::isfinite(dataNeutral.vx(ix,iy,iz)) && std::isfinite(data.vy(ix,iy,iz))
+                                && std::isfinite(dataNeutral.vy(ix,iy,iz)) && std::isfinite(data.vz(ix,iy,iz)) && std::isfinite(dataNeutral.vz(ix,iy,iz)));
+            if (!cbad && !vbad) continue;
+            const T_indexType c = ix >= 1 ? ix : 1;
+            std::fprintf(stderr, "NaN CHECK: non-finite (or non-positive density/energy) state %s, step %lld, t = %.9e: %.0f bad values on this rank (%.0f on all ranks)\n"
+                                 "  first at local index ix = %lld (x = %.6e): rho_p %.6e rho_n %.6e eps_p %.6e eps_n %.6e vx_p %.6e vx_n %.6e vy_p %.6e vy_n %.6e\n"
+                                 "  neighbours rho_p %.6e %.6e, rho_n %.6e %.6e, eps_p %.6e %.6e, eps_n %.6e %.6e\n",
+                         stage, step, time, local, total, static_cast<long long>(ix), static_cast<double>(data.xc(c)),
+                         static_cast<double>(data.rho(c,iy,iz)), static_cast<double>(dataNeutral.rho(c,iy,iz)),
+                         static_cast<double>(data.energy_ion(c,iy,iz)), static_cast<double>(dataNeutral.energy(c,iy,iz)),
+                         static_cast<double>(data.vx(ix,iy,iz)), static_cast<double>(dataNeutral.vx(ix,iy,iz)),
+                         static_cast<double>(data.vy(ix,iy,iz)), static_cast<double>(dataNeutral.vy(ix,iy,iz)),
+                         static_cast<double>(data.rho(c-1,iy,iz)), static_cast<double>(data.rho(c+1,iy,iz)),
+                         static_cast<double>(dataNeutral.rho(c-1,iy,iz)), static_cast<double>(dataNeutral.rho(c+1,iy,iz)),
+                         static_cast<double>(data.energy_ion(c-1,iy,iz)), static_cast<double>(data.energy_ion(c+1,iy,iz)),
+                         static_cast<double>(dataNeutral.energy(c-1,iy,iz)), static_cast<double>(dataNeutral.energy(c+1,iy,iz)));
+            iz = data.nz + 1; iy = data.ny + 1; break;
+        }
+        std::fflush(stderr);
+    }
+#ifdef USE_MPI
+    if (harness_ptr) MPI_Barrier(harness_ptr->MPIManager.getComm());
+    if (harness_ptr) harness_ptr->MPIManager.abort("NaN check: non-finite state (see the NaN CHECK lines)", false);
+#endif
+    std::abort();
+}
+
 template<typename T_EOS>
 void PIP<T_EOS>::noiseCheck(typename LARE::LARE3DST<T_EOS>::simulationData &data,
                             typename LARE::LARE3DNF<T_EOS>::simulationData &dataNeutral,
@@ -2685,13 +2845,14 @@ void PIP<T_EOS>::printConfiguration(typename LARE::LARE3DST<T_EOS>::simulationDa
         printf("  n-level radiation      : %s\n", onoff(ps.nlevel_radiation));
         printf("  n-level populations    : %s\n", ps.nlevel_test_advection ? "ADVECTION TEST (no ionisation/recombination, populations only remapped)"
                                               : ps.implicit ? "in the implicit (PETSc) solve with the fluids"
+                                              : ps.nlevel_local_implicit ? "backward Euler in each cell (implicit, any stiffness)"
                                               : ps.nlevel_subcycle ? "explicit, sub-cycled in each cell" : "explicit, one step (time step limited)");
         printf("  n-level energy         : %s\n", !ps.ionisation_potential ? "off (ionisation_potential = false)"
                                               : ps.nlevel_radiation && ps.nlevel_photo_heating ? "collisional + photoionisation heating + radiative recombination cooling"
                                               : "collisional (ionisation, excitation, three-body recombination, de-excitation)");
         if (ps.ionisation_potential)
             printf("  n-level A_heat         : %s\n", ps.nlevel_balance_heating ? "on (balances the initial loss in each cell)" : "off");
-        if (!ps.implicit && ps.nlevel_subcycle)
+        if (!ps.implicit && !ps.nlevel_local_implicit && ps.nlevel_subcycle)
             printf("  n-level sub-cycling    : h R <= %g, at most %d sub-steps\n", static_cast<double>(ps.nlevel_subcycle_cfl), ps.nlevel_max_subcycles);
     }
     printf("  T0 = %g K, n0 = %g, t_ir = %g\n",

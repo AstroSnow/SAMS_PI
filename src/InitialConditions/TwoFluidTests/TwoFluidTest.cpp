@@ -148,6 +148,7 @@ namespace examples
                 plasma_source.ionisation_potential = (plasma_source.ion_rec_empirical || plasma_source.ion_rec_nlevel) && sh21.ionisation_potential;
                 plasma_source.n0 = sh21.n0;
                 plasma_source.nlevel_subcycle = sh21.nlevel_subcycle;
+                plasma_source.nlevel_local_implicit = sh21.nlevel_local_implicit;
                 plasma_source.nlevel_test_advection = sh21.nlevel_test_advection;
                 plasma_source.nlevel_balance_heating = sh21.nlevel_balance_heating;
                 plasma_source.nlevel_radiation = sh21.nlevel_radiation;
