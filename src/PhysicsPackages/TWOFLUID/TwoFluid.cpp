@@ -1173,15 +1173,17 @@ void PIP<T_EOS>::set_dt_collisional(LARE::LARE3DST<T_EOS>::simulationData &data,
     // Momentum exchange, at the vertices it updates (0..n, as apply_two_fluid_source)
     SAMS::T_dataType momentum_rate;
     if (plasma_source.vertex_rates) {
+        auto rnv = plasma_source.rho_n_ac_vertex, rpv = plasma_source.rho_p_ac_vertex;   // (only the arrays: see nanCheck)
         momentum_rate = portableWrapper::applyReduction(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
-            return plasma_source.rho_n_ac_vertex(ix,iy,iz) + plasma_source.rho_p_ac_vertex(ix,iy,iz);
+            return rnv(ix,iy,iz) + rpv(ix,iy,iz);
         }, maxOp, SAMS::T_dataType(0.0), Range(0, data.nx), Range(0, data.ny), Range(0, data.nz));
     } else {
+        auto ac = plasma_source.ac, rp = data.rho, rn = dataNeutral.rho;
         momentum_rate = portableWrapper::applyReduction(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
             SAMS::T_dataType ac_v = 0.0, rho_v = 0.0;   // 8-cell averages, as get_collisional_source_terms
             for (int a = 0; a <= 1; ++a) for (int b = 0; b <= 1; ++b) for (int c = 0; c <= 1; ++c) {
-                ac_v  += plasma_source.ac(ix + a, iy + b, iz + c);
-                rho_v += data.rho(ix + a, iy + b, iz + c) + dataNeutral.rho(ix + a, iy + b, iz + c);
+                ac_v  += ac(ix + a, iy + b, iz + c);
+                rho_v += rp(ix + a, iy + b, iz + c) + rn(ix + a, iy + b, iz + c);
             }
             return 0.125*ac_v * 0.125*rho_v;
         }, maxOp, SAMS::T_dataType(0.0), Range(0, data.nx), Range(0, data.ny), Range(0, data.nz));
@@ -1194,12 +1196,13 @@ void PIP<T_EOS>::set_dt_collisional(LARE::LARE3DST<T_EOS>::simulationData &data,
     // These rates grow as Gamma_ion (exponentially with the temperature) where the last neutrals of a hot,
     // ionised region go: limiting by them held dt at ~1/Gamma_ion in the low-density sheet.
     const bool mass_implicit = plasma_source.ion_rec_nlevel && plasma_source.nlevel_local_implicit;
+    auto sm = plasma_source.source_mass, smn = plasma_source.source_mass_n, se = plasma_source.source_energy, sen = plasma_source.source_energy_n;
+    auto sx = plasma_source.source_energy_exch, sxn = plasma_source.source_energy_n_exch;
+    auto rp = data.rho, rn = dataNeutral.rho, ep = data.energy_ion, en = dataNeutral.energy;
     const SAMS::T_dataType cell_rate = portableWrapper::applyReduction(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
-        const SAMS::T_dataType mass_rate = mass_implicit ? 0.0 : std::max(std::abs(plasma_source.source_mass(ix,iy,iz))/data.rho(ix,iy,iz),
-                                                    std::abs(plasma_source.source_mass_n(ix,iy,iz))/dataNeutral.rho(ix,iy,iz));
-        const SAMS::T_dataType energy_rate = std::max(
-            std::abs(plasma_source.source_energy(ix,iy,iz) - plasma_source.source_energy_exch(ix,iy,iz))/data.energy_ion(ix,iy,iz),
-            std::abs(plasma_source.source_energy_n(ix,iy,iz) - plasma_source.source_energy_n_exch(ix,iy,iz))/dataNeutral.energy(ix,iy,iz));
+        const SAMS::T_dataType mass_rate = mass_implicit ? 0.0 : std::max(std::abs(sm(ix,iy,iz))/rp(ix,iy,iz), std::abs(smn(ix,iy,iz))/rn(ix,iy,iz));
+        const SAMS::T_dataType energy_rate = std::max(std::abs(se(ix,iy,iz) - sx(ix,iy,iz))/ep(ix,iy,iz),
+                                                      std::abs(sen(ix,iy,iz) - sxn(ix,iy,iz))/en(ix,iy,iz));
         return std::max(mass_rate, energy_rate);
     }, maxOp, SAMS::T_dataType(0.0), Range(1, data.nx), Range(1, data.ny), Range(1, data.nz));
 
@@ -2697,12 +2700,17 @@ void PIP<T_EOS>::nanCheck(typename LARE::LARE3DST<T_EOS>::simulationData &data,
     auto sumOp = LAMBDA(SAMS::T_dataType &a, const SAMS::T_dataType &b) { a += b; };
     auto bad = LAMBDA(SAMS::T_dataType v) -> SAMS::T_dataType { return std::isfinite(v) ? 0.0 : 1.0; };
     auto badpos = LAMBDA(SAMS::T_dataType v) -> SAMS::T_dataType { return (std::isfinite(v) && v > 0.0) ? 0.0 : 1.0; };   // must be > 0
+    // The kernels capture only the arrays they read: the reductions copy their functor for every index of the
+    // outer loops, and a functor holding data, dataNeutral and plasma_source copies those whole structs each time
+    // (this check, run 7 times a step, then cost more than the step).
+    auto rp = data.rho, ep = data.energy_ion, rn = dataNeutral.rho, en = dataNeutral.energy;
+    auto vxp = data.vx, vyp = data.vy, vzp = data.vz, vxn = dataNeutral.vx, vyn = dataNeutral.vy, vzn = dataNeutral.vz;
     const SAMS::T_dataType nc = portableWrapper::applyReduction(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
-        return badpos(data.rho(ix,iy,iz)) + badpos(data.energy_ion(ix,iy,iz)) + badpos(dataNeutral.rho(ix,iy,iz)) + badpos(dataNeutral.energy(ix,iy,iz));
+        return badpos(rp(ix,iy,iz)) + badpos(ep(ix,iy,iz)) + badpos(rn(ix,iy,iz)) + badpos(en(ix,iy,iz));
     }, sumOp, SAMS::T_dataType(0.0), Range(1, data.nx), Range(1, data.ny), Range(1, data.nz));
     const SAMS::T_dataType nv = portableWrapper::applyReduction(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
-        return bad(data.vx(ix,iy,iz)) + bad(data.vy(ix,iy,iz)) + bad(data.vz(ix,iy,iz))
-             + bad(dataNeutral.vx(ix,iy,iz)) + bad(dataNeutral.vy(ix,iy,iz)) + bad(dataNeutral.vz(ix,iy,iz));
+        return bad(vxp(ix,iy,iz)) + bad(vyp(ix,iy,iz)) + bad(vzp(ix,iy,iz))
+             + bad(vxn(ix,iy,iz)) + bad(vyn(ix,iy,iz)) + bad(vzn(ix,iy,iz));
     }, sumOp, SAMS::T_dataType(0.0), Range(0, data.nx), Range(0, data.ny), Range(0, data.nz));
     double local = static_cast<double>(nc + nv), total = local;
 #ifdef USE_MPI
