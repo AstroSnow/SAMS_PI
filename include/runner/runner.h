@@ -8,8 +8,16 @@
 #include "io/writerSimple.h"
 #include "timer.h"
 #include "welcome.h"
+#include "checkpoint.h"
 #include <tuple>
 #include <sstream>
+#include <cstdlib>
+#include <array>
+#include <string>
+#include <type_traits>
+#include <chrono>
+#include <ctime>
+#include <cstdio>
 
 namespace SAMS
 {
@@ -100,6 +108,17 @@ namespace SAMS
             std::string name = "";
         };
 
+        /** Real (wall clock) time, used to record how long the run takes between snapshots.
+         *  Started when the runner is constructed (the start of the program), so the first
+         *  snapshot also includes the set up time. steady_clock is monotonic, so it is not
+         *  affected by changes to the system clock. */
+        std::chrono::steady_clock::time_point wallStart = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point wallLast = wallStart; //Time of the previous snapshot
+
+        /** Restart (checkpoint) module, see src/Checkpoint/checkpoint.h */
+        checkpointManager checkpoints;
+        SAMS::T_sizeType outputCount = 0;  //Number of snapshots written so far (also the next file number)
+
         std::map<std::string, internalPackageInfo> simulationInfoMap;
         std::array<bool, sizeof...(Packages)> simulationActiveFlags; //Active isn't in the map for performance reasons
         std::vector<std::string> outputVariables;
@@ -145,11 +164,16 @@ namespace SAMS
         FULL_CALL_X(initialConditions); //Set initial conditions
         FULL_CALL_X(setBoundaryConditions); //Set boundary conditions
         FULL_CALL_X(defaultVariables); //Set default variable values
+        
+        FULL_CALL_X(initialiseSource);
 
-        FULL_CALL_X(beforeStartOfTimestep); //Actions just before the step starts
+        FULL_CALL_X(beforeStartOfTimestep); //Actions to perform just prior to timestep (i.e. before core solver)
+        FULL_CALL_X(applySourceTermsStart); //
+        FULL_CALL_X(afterSourceTermsStart); //Re-prepare packages whose prepared state the source step invalidated
         FULL_CALL_X(startOfTimestep); //Actions to perform at the start of each timestep
         FULL_CALL_X(halfTimestep); //Actions to perform at half timestep
         FULL_CALL_X(endOfTimestep); //Actions to perform at end of timestep
+        FULL_CALL_X(afterEndOfTimestep); //Actions to perform at after end of timestep
         CALL_X(calculateTimestep); //Set the timestep for simulations
         CALL_X(getTimestep);
         /**
@@ -180,6 +204,38 @@ namespace SAMS
             terminate = (localTerm == 1);
 #endif
             return terminate;
+        }
+
+        CALL_X(saveCheckpoint); //Packages add the state they keep outside registered variables (checkpointState&)
+        CALL_X(loadCheckpoint); //Packages restore it on restart (const checkpointState&)
+
+        /** Write a checkpoint: run state from the runner, package state from saveCheckpoint hooks */
+        void writeCheckpoint(const std::string &status){
+            harness& h = getHarness();
+            const timeState& tData = std::get<timeState>(runnerData);
+            checkpointHeader hd{tData.time, tData.dt, static_cast<long long>(tData.step), static_cast<long long>(outputCount),
+                                h.MPIManager.getSize(), h.MPIManager.getRank()};
+            checkpointState state;
+            callCore_saveCheckpoint(state);
+            checkpoints.write(h.variableRegistry, hd, state, h.MPIManager.getComm(), status);
+        }
+
+        /** Restore a checkpoint after the normal set-up (all variables allocated, packages initialised) */
+        void readCheckpoint(){
+            harness& h = getHarness();
+            checkpointHeader hd;
+            checkpointState state;
+            checkpoints.read(h.variableRegistry, h.MPIManager.getRank(), h.MPIManager.getSize(), hd, state);
+            timeState& tData = std::get<timeState>(runnerData);
+            tData.time = hd.time; tData.dt = hd.dt; tData.step = hd.step;
+            outputCount = static_cast<SAMS::T_sizeType>(hd.outputCount);
+            //Give every package the restored dt, step and time, as the previous step's getTimestep did:
+            //packages read their copy of the previous dt before the next calculateTimestep (e.g. LARE's
+            //shock-viscosity limiter in lagrangian_prepare)
+            callCore_getTimestep();
+            callCore_loadCheckpoint(state);
+            SAMS::cout << "Restarted from " << checkpoints.restartDirectory() << " at step " << tData.step << ", time " << tData.time
+                       << " (" << outputCount << " snapshots already written)" << std::endl;
         }
 
         CALL_X(queryOutput); //Query whether output is needed this timestep
@@ -503,8 +559,48 @@ namespace SAMS
             callCore_initialize();
         }
 
+        /**
+         * Record the simulation time and the real (wall clock) time in a snapshot file, so that
+         * the time taken between snapshots can be recovered later. Called once per file, straight
+         * after the file is opened. Writers that do not support metadata ignore these calls.
+         *   time, iteration                       simulation time and step number
+         *   wallclock_elapsed_s                   real seconds since the program started
+         *   wallclock_since_previous_snapshot_s   real seconds since the previous snapshot was started
+         *                                         (includes the time spent writing that snapshot)
+         *   wallclock_utc                         calendar time of the snapshot (UTC, ISO 8601)
+         *   snapshot_index                        number of the snapshot (matches the file name)
+         */
+        template<typename W>
+        void writeSnapshotMetadata(W &writer, SAMS::T_sizeType snapshotIndex){
+            const auto &tData = std::get<timeState>(runnerData);
+            writer.setTime(static_cast<double>(tData.time), static_cast<size_t>(tData.step));
+
+            const auto now = std::chrono::steady_clock::now();
+            const double sinceStart = std::chrono::duration<double>(now - wallStart).count();
+            const double sinceLast  = std::chrono::duration<double>(now - wallLast).count();
+            wallLast = now;
+
+            char buf[64];
+            std::snprintf(buf, sizeof buf, "%.6f", sinceStart);
+            writer.setKeyValue("wallclock_elapsed_s", buf);
+            std::snprintf(buf, sizeof buf, "%.6f", sinceLast);
+            writer.setKeyValue("wallclock_since_previous_snapshot_s", buf);
+
+            const std::time_t calendarNow = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+            std::tm utc{};
+    #if defined(_WIN32)
+            gmtime_s(&utc, &calendarNow);
+    #else
+            gmtime_r(&calendarNow, &utc);
+    #endif
+            std::strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &utc);
+            writer.setKeyValue("wallclock_utc", buf);
+
+            std::snprintf(buf, sizeof buf, "%zu", static_cast<size_t>(snapshotIndex));
+            writer.setKeyValue("snapshot_index", buf);
+        }
+
         void writeOutput(){
-            static SAMS::T_sizeType outputCount = 0;
             //Create writer
     #if defined(USE_HDF5)
             HDF5File writer(getHarness());
@@ -515,8 +611,9 @@ namespace SAMS
             std::stringstream ss;
             ss << std::setw(5) << std::setfill('0') << outputCount;
 
-            std::string Name = "diagnostics_" + ss.str();
+            std::string Name = "SAMS_testdata/diagnostics_" + ss.str();
             writer.openFile(Name.c_str());
+            writeSnapshotMetadata(writer, outputCount); //Simulation time + real (wall clock) time of this snapshot
             registerOutputMeshes(writer);
             registerOutputVariables(writer);
             writeOutputMeshes(writer);
@@ -534,13 +631,35 @@ namespace SAMS
             //Initialize the harness
             getHarness().initialize(argc, argv);
             //This Must be changed so that there is more control over decomposition
-            getHarness().MPIManager.autoDecomposition({false,false,false});
+            //Optional override: SAMS_DECOMPOSITION="nx,ny,nz" (processors per axis, 0 = let MPI_Dims_create
+            //choose), e.g. "0,1,1" to split only in x. Unset: fully automatic, as before.
+            {
+                using mpiManagerType = std::remove_reference_t<decltype(getHarness().MPIManager)>;
+                const char *decompEnv = nullptr;
+#ifdef USE_MPI
+                decompEnv = std::getenv("SAMS_DECOMPOSITION");
+#endif
+                if (decompEnv && *decompEnv) {
+                    std::array<int, mpiManagerType::Dims> decomposition;
+                    decomposition.fill(1);
+                    std::stringstream ss(decompEnv);
+                    std::string item;
+                    for (int i = 0; i < mpiManagerType::Dims && std::getline(ss, item, ','); i++)
+                        decomposition[i] = std::stoi(item);
+                    std::array<bool, mpiManagerType::Dims> periodic;
+                    periodic.fill(false);
+                    getHarness().MPIManager.setDecomposition(decomposition, periodic);
+                } else {
+                    getHarness().MPIManager.autoDecomposition({false,false,false});
+                }
+            }
             //Bind the control functions
             auto& ctrlFuncs = SAMS::getItemFromTuple<controlFunctions>(runnerData);
             ctrlFuncs.bind(this);
             ctrlFuncs.bindCalculateTimestep(&runner::callCalculateTimestep);
             ctrlFuncs.bindIsActive(&runner::callIsPackageActive);
             ctrlFuncs.bindActivate(&runner::callActivatePackage);
+            checkpoints.configureFromEnvironment();
             //Turn off all simulations
             std::fill(simulationActiveFlags.begin(), simulationActiveFlags.end(), false);
             buildInfo();
@@ -559,7 +678,12 @@ namespace SAMS
             defaultVariables(); //Set default variable values
             initialConditions(); //Set initial conditions
             setBoundaryConditions(); //Attach boundary conditions
-            writeOutput(); //Write initial output
+            initialiseSource();
+            if (checkpoints.restartRequested()){
+                readCheckpoint(); //Continue from a checkpoint: overwrite the initial state
+            } else {
+                writeOutput(); //Write initial output
+            }
         }
 
         void runPackages(){
@@ -570,21 +694,36 @@ namespace SAMS
                 }
                 beforeStartOfTimestep(); //Set timestep value
                 calculateTimestep(); //Set timestep value
+                applySourceTermsStart(); //Apply source terms (first Strang half-step)
+                afterSourceTermsStart(); //Recompute pressure, shock viscosity etc. from the post-source state
                 startOfTimestep(); //Start of timestep (predictor)
                 halfTimestep(); //Half timestep (correction)
                 auto& tData = std::get<timeState>(runnerData);
                 tData.step++;
                 tData.time += tData.dt;
                 endOfTimestep(); //End of timestep (remap for LARE3D)
+                afterEndOfTimestep();
                 if (queryOutput()){
                     writeOutput(); //If ANY package says to output, do so
                 }                    
                 if (queryTerminate()){// If ANY package says to terminate, do so
                     break;
                 }
+                const auto ckptAction = checkpoints.afterStep(std::get<timeState>(runnerData).time, std::get<timeState>(runnerData).step,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - wallStart).count(), getHarness().MPIManager.getComm());
+                if (ckptAction != checkpointManager::action::none){
+                    writeCheckpoint(ckptAction == checkpointManager::action::writeAndStop ? "stopped_walltime" : "running");
+                }
+                if (ckptAction == checkpointManager::action::writeAndStop){
+                    SAMS::cout << "Wall-time limit (SAMS_CHECKPOINT_WALLTIME = " << checkpoints.wallTimeLimit() << " s) reached: checkpoint written, stopping at step "
+                               << std::get<timeState>(runnerData).step << ", time " << std::get<timeState>(runnerData).time
+                               << ". Continue with SAMS_RESTART=" << checkpoints.directory() << std::endl;
+                    return;
+                }
                 steer(); //Computational steering
             }
             writeOutput(); //Final output
+            checkpoints.markComplete(getHarness().MPIManager.getRank());
             SAMS::cout << "Simulation complete. Time stepping ended at step " << std::get<timeState>(runnerData).step << " and time " << std::get<timeState>(runnerData).time << std::endl;
         }
 

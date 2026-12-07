@@ -15,6 +15,8 @@ option(ARRAY_BOUNDS_CHECKING "Enable array bounds checking" OFF)
 option(ARRAY_SET_CHECKER "Enable array set element checking" OFF)
 #Enable MPI
 option(MPI "Enable MPI" OFF)
+#NetCDF is needed only to read the atomic rate tables of the n-level ionisation model (PIP ion_rec_nlevel)
+option(USE_NETCDF "Build with NetCDF (atomic rate tables for ion_rec_nlevel)" ON)
 #Enable Kokkos CUDA backend
 option(KOKKOS_CUDA "Enable Kokkos with CUDA backend" OFF)
 #Enable Kokkos HIP backend
@@ -37,6 +39,30 @@ option(TIMER_SUPPORT "Enable timing of packages" OFF)
 option(DEBUG_COMPILE "Compile with -O0 (debug compile mode)" OFF)
 #Allow rank inconsistency in queries for whole code events (terminate, output)
 option(ALLOW_RANK_INCONSISTENCY "Allow rank inconsistency in queries for whole code events (terminate, output)" OFF)
+
+##################################
+if(USE_NETCDF)
+# Prefer imported NetCDF targets when available
+if(TARGET NetCDF::NetCDF_C)
+  set(NETCDF_LINK_TARGET NetCDF::NetCDF_C)
+elseif(TARGET NetCDF::NetCDF)
+  set(NETCDF_LINK_TARGET NetCDF::NetCDF)
+endif()
+# Fallback find for library/include if variables are empty
+if(NOT NetCDF_INCLUDE_DIRS)
+  find_path(NetCDF_INCLUDE_DIRS netcdf.h)
+endif()
+if(NOT NetCDF_LIBRARIES)
+  find_library(NetCDF_LIBRARIES netcdf)
+endif()
+if(NOT NETCDF_LINK_TARGET AND (NOT NetCDF_LIBRARIES OR NOT NetCDF_INCLUDE_DIRS))
+  message(FATAL_ERROR "NetCDF not found. It is only needed for ion_rec_nlevel: configure with -DUSE_NETCDF=OFF to build without it.")
+endif()
+add_compile_definitions(SAMS_HAVE_NETCDF)
+else()
+  message(STATUS "NetCDF disabled (USE_NETCDF=OFF): ion_rec_nlevel (atomic rate tables) is not available")
+endif()
+##################################
 
 if (TIMER_SUPPORT)
   message(STATUS "Enabling timer support")
@@ -161,7 +187,8 @@ if (HAVE_OPENMP)
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fopenmp")
 endif()
 
-find_package(HDF5 REQUIRED COMPONENTS CXX)
+# The HDF5 writer uses the C API only (hdf5.h), so a parallel HDF5 without the C++ library also works
+find_package(HDF5 REQUIRED COMPONENTS C)
 
 #Recursively gather all .cpp source files in src/
 file(GLOB_RECURSE SAMS_SOURCES src/*.cpp)
@@ -183,6 +210,17 @@ if(NATIVE_HIP)
 endif()
 
 add_executable(sams ${SAMS_SOURCES})
+
+# Git commit / branch / uncommitted-changes stamp, refreshed at every build and printed in the
+# start-up configuration block (TwoFluid.cpp). Only files that include sams_git_info.h are rebuilt,
+# and only when the stamp actually changes.
+add_custom_target(sams_git_info
+  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DOUT=${CMAKE_BINARY_DIR}/generated/sams_git_info.h
+          -P ${CMAKE_SOURCE_DIR}/cmake/gitInfo.cmake
+  BYPRODUCTS ${CMAKE_BINARY_DIR}/generated/sams_git_info.h
+  COMMENT "Updating git version stamp")
+add_dependencies(sams sams_git_info)
+target_include_directories(sams PRIVATE ${CMAKE_BINARY_DIR}/generated)
 message(STATUS "CMAKE_SOURCE_DIR=${CMAKE_SOURCE_DIR}")
   
 
@@ -190,6 +228,7 @@ target_include_directories(sams PRIVATE ${HDF5_INCLUDE_DIRS})
 target_include_directories(sams PRIVATE "${CMAKE_SOURCE_DIR}/src/PhysicsPackages/LARE")
 target_include_directories(sams PRIVATE "${CMAKE_SOURCE_DIR}/src/PhysicsPackages/LARE/include")
 target_include_directories(sams PRIVATE "${CMAKE_SOURCE_DIR}/src/PhysicsPackages/")
+target_include_directories(sams PRIVATE "${CMAKE_SOURCE_DIR}/src/Checkpoint")
 target_include_directories(sams PRIVATE "${CMAKE_SOURCE_DIR}/src/InitialConditions/LARE")
 target_include_directories(sams PRIVATE "${CMAKE_SOURCE_DIR}/src/InitialConditions/SodShockTube")
 target_include_directories(sams PRIVATE "${CMAKE_SOURCE_DIR}/src/InitialConditions/BrioAndWu")
@@ -205,8 +244,25 @@ target_include_directories(sams PRIVATE "${CMAKE_SOURCE_DIR}/include")
 target_link_libraries(sams PRIVATE ${HDF5_LIBRARIES})
 target_link_libraries(sams PRIVATE stdc++)
 
+####################################
+if(USE_NETCDF)
+  if(NETCDF_LINK_TARGET)
+    target_link_libraries(sams PRIVATE ${NETCDF_LINK_TARGET})
+  else()
+    target_link_libraries(sams PRIVATE ${NetCDF_LIBRARIES})
+    target_include_directories(sams PRIVATE ${NetCDF_INCLUDE_DIRS})
+  endif()
+endif()
+####################################
+
 if (KOKKOS_CUDA OR KOKKOS_HIP OR KOKKOS_SYCL OR KOKKOS_OPENMP)
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DUSE_KOKKOS")
   find_package(Kokkos REQUIRED)
   target_link_libraries(sams PRIVATE Kokkos::kokkos)
 endif()
+
+target_link_libraries(sams PRIVATE ${MPI_CXX_LIBRARIES})
+target_include_directories(sams 
+    PRIVATE 
+    ${MPI_CXX_INCLUDE_PATH}
+)

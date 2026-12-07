@@ -20,6 +20,11 @@
 #include "OrszagTang3D.h"
 #include "EmeryWindTunnel.h"
 #include "KarmanVortex.h"
+#include "InitialConditions/TwoFluidTests/TwoFluidTest.h"
+
+#include "LARE3DSingleTemperature/shared_data.h"
+#include "LARE3DNeutralFluid/shared_data.h"
+#include "TWOFLUID/twofluid.h"
 
 #include "builtInBoundaryConditions.h"
 
@@ -36,9 +41,11 @@ int main(int argc, char *argv[]){
     //Print welcome message
     SAMS::printWelcomeMessage();
 
+    {   //Scope of the runner: it (and the MPI types it holds) is destroyed before MPI is finalized
     //Create and initialize the runner
-    SAMS::runner<LARE::LARE3D<>, LARE::LARE3DInitialConditions<>, examples::SodShockTube<>, examples::BrioAndWu<>, examples::MHDRotor<>, examples::OrszagTang<>, examples::OrszagTang3D<>, examples::EmeryWindTunnel<>, 
-        examples::KarmanVortex<>> runner;
+    SAMS::runner<LARE::LARE3D<>, LARE::LARE3DST<>, LARE::LARE3DNF<>, TWOFLUID::PIP<>, LARE::LARE3DInitialConditions<>, examples::SodShockTube<>, examples::BrioAndWu<>,
+		    examples::MHDRotor<>, examples::OrszagTang<>, examples::OrszagTang3D<>, examples::EmeryWindTunnel<>, 
+        examples::KarmanVortex<>, examples::TwoFluidTest > runner;
     runner.initialize(argc, argv);
     //Finish welcome message
     SAMS::finishWelcomeMessage();
@@ -56,6 +63,11 @@ int main(int argc, char *argv[]){
     runner.finalizePackages();
     //Finalize the runner
     runner.finalize();
+    }
+
     portableWrapper::finalize();
-		SAMS::MPI::finalize();
+    //Finalize MPI (without it every MPI run ended with an "exited without calling finalize" error
+    //and a non-zero exit status)
+    SAMS::MPI::finalize();
+    return 0;
 }

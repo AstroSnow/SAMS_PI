@@ -735,7 +735,7 @@ namespace SAMS
         bool isEdge(int axis, SAMS::domain::edges edgeType) const
         {
             //Always on an edge if axis is not decomposed
-            if (axis > Dims-1){
+            if (axis < 0 || axis > Dims-1){
                 return true;
             }
             int neighborIndex = axis * 2 + (edgeType==SAMS::domain::edges::lower ? 0 : 1);
@@ -747,6 +747,7 @@ namespace SAMS
          */
         bool isEdgeNP(int axis, SAMS::domain::edges edgeType) const
         {
+            if (axis < 0 || axis > Dims-1) return true; //Not decomposed
             if (edgeType == SAMS::domain::edges::lower) {
                 return coords[axis] == 0;
             } else {
@@ -759,6 +760,7 @@ namespace SAMS
          */
         bool isPeriodic(int axis) const
         {
+            if (axis < 0) return false; //Not decomposed
             return periods[axis] != 0;
         }
 
@@ -792,8 +794,11 @@ namespace SAMS
             }*/
            #ifdef USE_MPI
             //Now set part of the global axis that is on this processor
+            //A non-decomposed axis (axis < 0) starts at 0. Indexing coords/dims with -1 reads the
+            //member before the array (dims[-1] is part of rootComm), which is undefined and divides
+            //by zero when that word happens to be 0 (e.g. OpenMPI with a non-PIE executable).
             size_t localLB = 0;
-            for(int i=0; i<coords[axis]; i++){
+            for(int i=0; axis >= 0 && i<coords[axis]; i++){
                 size_t procElements = globalElements / dims[axis];
                 size_t remainder = globalElements % dims[axis];
                 if (i < remainder)
@@ -1130,7 +1135,10 @@ namespace SAMS
                 {
                     if (i == axis) {
                         //In the direction being created, only send the last real cells
-                        LB[i] = dims[i].getLocalDomainLB();
+                        //A staggered (HALF_CELL) axis shares its edge point with the neighbour (this rank's
+                        //point 0 is the lower neighbour's point n), so skip that shared point: the neighbour's
+                        //first ghost must hold the point one in from the shared one (ghostAdjust = 1; 0 if centred)
+                        LB[i] = dims[i].getLocalDomainLB() + getstaggerRegistry().getGhostAdjust(dims[i].stagger);
                         //Note! Sending lower bounds so need to send number matching upper ghosts
                         UB[i] = LB[i] + dims[i].upperGhosts-1;
                     } else {
@@ -1148,8 +1156,9 @@ namespace SAMS
                     if  (i == axis) {
                         //In the direction being created send the last real cells
                         //Note we are sending at top of domain so count must be for LOWER ghosts
-                        LB[i] = dims[i].getLocalDomainUB() - dims[i].lowerGhosts+1;
-                        UB[i] = dims[i].getLocalDomainUB();
+                        //Skip the shared edge point of a staggered axis, as for the lower send above
+                        UB[i] = dims[i].getLocalDomainUB() - getstaggerRegistry().getGhostAdjust(dims[i].stagger);
+                        LB[i] = UB[i] - dims[i].lowerGhosts+1;
                     } else {
                         //In other directions, send the whole local domain
                         LB[i] = dims[i].getLocalLB();
@@ -1253,6 +1262,23 @@ namespace SAMS
             //Use precreated MPI datatypes for the variable slices
             checkMPIError(MPI_Sendrecv(static_cast<char*>(data), 1, mpiSend[sendIndex], neighbors[sendIndex], 0, static_cast<char*>(data), 1, mpiRecv[recvIndex], neighbors[recvIndex], 0, comm, MPI_STATUS_IGNORE));
             SAMS::debugAll3 << "Completed halo exchange on axis " << axis << std::endl;
+#endif
+        }
+
+        /**
+         * True if the halo exchange on this axis and edge involves no OTHER rank: both partners are this rank
+         * (a periodic axis that is not split) or MPI_PROC_NULL (a real domain edge). Such an exchange is not a
+         * collective operation, so a rank can do it on its own (e.g. inside a solver whose steps differ by rank).
+         */
+        bool haloIsLocal([[maybe_unused]] int axis, [[maybe_unused]] SAMS::domain::edges edgeType) const
+        {
+#ifdef USE_MPI
+            const int sendIndex = (edgeType == SAMS::domain::edges::lower ? axis*2 : axis*2+1);
+            const int recvIndex = (edgeType == SAMS::domain::edges::lower ? axis*2+1 : axis*2);
+            auto local = [this](int n) { return n == MPI_PROC_NULL || n == this->rank; };
+            return local(neighbors[sendIndex]) && local(neighbors[recvIndex]);
+#else
+            return true;
 #endif
         }
 

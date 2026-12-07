@@ -225,6 +225,7 @@ namespace LARE
         lineArray grav_r;
         lineArray grav_z;
         volumeArray delta_ke; // Remap kinetic energy correction
+        volumeArray delta_me; // Remap magnetic energy correction (LARE3DST only, see its endOfTimestep)
         volumeArray x, y, z;
         volumeArray xp, yp, zp;
 
@@ -466,6 +467,8 @@ namespace LARE
          */
         void getTimestep(SAMS::timeState &timeData, simulationData &data){
             data.dt = timeData.dt;
+            data.step = timeData.step;
+            data.time = timeData.time;
         }
 
         template<typename T>
