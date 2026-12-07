@@ -39,7 +39,7 @@ namespace LARE
         {
             pw::assign(data.delta_ke, 0.0);
         }
-        // remap magnetic-energy correction (see endOfTimestep in shared_data.h)
+        if (data.rme) // remap magnetic-energy correction (see endOfTimestep in shared_data.h)
         {
             pw::assign(data.delta_me, 0.0);
         }

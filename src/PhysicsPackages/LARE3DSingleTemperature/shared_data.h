@@ -256,8 +256,10 @@ namespace LARE
             // lost by each face element is measured (energy before and after, less the energy carried by the
             // field flux through its x-faces, xremap.cpp) and returned here as heat to the two cells either side
             // of the face. x-pass only (not yet the y- and z-passes), so for flows varying mainly in x.
-            magnetic_energy_correction(data);
-            this->energy_bcs();
+            if (data.rme){
+                magnetic_energy_correction(data);
+                this->energy_bcs();
+            }
             eta_calc(data);
         }
 

@@ -23,6 +23,7 @@ namespace LARE{
         data.mf = 1.2;
 
         data.rke = false; // Remap kinetic energy correction off by default
+        data.rme = false; // Remap magnetic energy correction off by default
 
         // Physical constants
         data.mu0 = mu0_si;

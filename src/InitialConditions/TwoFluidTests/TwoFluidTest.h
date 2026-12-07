@@ -74,6 +74,11 @@ namespace examples
             SAMS::T_dataType dt_snapshots = 10.0;
             SAMS::T_dataType x_half = 2000.0;
             SAMS::T_indexType nx = 100000;   // dx = 0.02
+            // Remap energy corrections (LARE numerics, off by default): rke returns the kinetic energy the remap
+            // dissipates as heat (both fluids), rme the magnetic energy (plasma, x-pass). The TwoFluidWIP
+            // production runs (collisions-only, IR, IRIP and n-level long runs) had both on.
+            bool rke = false;
+            bool rme = false;
         } sh21;
 
         /**

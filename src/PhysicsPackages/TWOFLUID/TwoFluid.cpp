@@ -1475,7 +1475,7 @@ void PIP<T_EOS>::printConfiguration(typename LARE::LARE3DST<T_EOS>::simulationDa
     printf("  shock viscosity        : visc1 = %g, visc2 = %g\n",
            static_cast<double>(data.visc1), static_cast<double>(data.visc2));
     printf("  rke (remap KE fix)     : plasma %s, neutral %s\n", onoff(data.rke), onoff(dataNeutral.rke));
-    printf("  remap magnetic energy  : returned as heat (x-pass)\n");
+    printf("  rme (remap mag. energy): plasma %s\n", onoff(data.rme));
     printf("Two-fluid coupling\n");
     printf("  collisions             : %s (alpha0 = %g)\n", onoff(ps.collisions), static_cast<double>(ps.alpha0));
     printf("  ion_rec_empirical      : %s\n", onoff(ps.ion_rec_empirical));

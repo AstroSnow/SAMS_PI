@@ -75,7 +75,7 @@ namespace LARE
         pw::fence();
 
         vx_by_flux(data, remap_data); // Evans and Hawley constrained transport remap of magnetic fluxes
-        // remap magnetic-energy correction (see endOfTimestep in shared_data.h)
+        if (data.rme) // remap magnetic-energy correction (see endOfTimestep in shared_data.h)
         {
             // remap magnetic-energy correction: magnetic energy dissipated by this transport of by (see endOfTimestep in shared_data.h). Before the update,
             // by holds the face flux Phi = B * (Eulerian face area); the Lagrangian field is Phi / (area * w1 / dx)
@@ -127,7 +127,7 @@ namespace LARE
         pw::fence();
 
         vx_bz_flux(data, remap_data); // Flux of bz due to vx
-        // remap magnetic-energy correction (see endOfTimestep in shared_data.h)
+        if (data.rme) // remap magnetic-energy correction (see endOfTimestep in shared_data.h)
         {
             // remap magnetic-energy correction: magnetic energy dissipated by this transport of bz (see endOfTimestep in shared_data.h). Before the update,
             // bz holds the face flux Phi = B * (Eulerian face area); the Lagrangian field is Phi / (area * w1 / dx)

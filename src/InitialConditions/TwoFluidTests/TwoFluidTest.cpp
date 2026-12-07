@@ -89,9 +89,10 @@ namespace examples
             data.j_max = 1.0;
             data.eta0 = 2.e-10;
 
-            // Remap kinetic energy correction, both fluids
-            data.rke = true;
-            dataNeutral.rke = true;
+            // Remap energy corrections: kinetic (both fluids) and magnetic (plasma)
+            data.rke = sh21.rke;
+            dataNeutral.rke = sh21.rke;
+            data.rme = sh21.rme;
 
             // The two-fluid parameters that define this problem. They are set here, rather than in
             // twofluid.h, so that the initial state and the source terms cannot disagree: the

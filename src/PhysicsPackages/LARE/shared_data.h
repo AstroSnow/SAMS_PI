@@ -153,6 +153,7 @@ namespace LARE
         // Physics selectors
         bool resistiveMHD; // Resistive MHD
         bool rke;          // Remap phase kinetic energy correction
+        bool rme = false;  // Remap magnetic energy correction (LARE3DST only, x-pass; see its endOfTimestep)
 
         // Shock viscosity coefficients
         T_dataType visc1;      // Linear shock viscosity coefficient

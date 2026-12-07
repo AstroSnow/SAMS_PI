@@ -31,8 +31,10 @@ the snapshots. `SAMS_DECOMPOSITION=0,1,1` splits the domain in x only.
 - The sources are applied in two explicit half-steps around the hydro step (Strang splitting). The ionisation and
   recombination exchange of momentum and thermal energy is backward Euler. The time step is limited by the
   collisional and ionisation rates, and ramps up from 1e-3 of the allowed step at the start.
-- **Numerics in LARE3DST/LARE3DNF:** the remap kinetic-energy correction (`rke`, with the 3D share of 1/4 per cell)
-  and a remap magnetic-energy correction (x-pass) return the energy the remap dissipates as heat.
+- **Numerics in LARE3DST/LARE3DNF (options, off by default):** the remap kinetic-energy correction `rke` (both
+  fluids; with the 3D share of 1/4 per cell) and the remap magnetic-energy correction `rme` (plasma, x-pass) return
+  the energy the remap dissipates as heat. Set them with `sh21.rke` and `sh21.rme`; the TwoFluidWIP production runs
+  had both on.
 - A NaN/positivity check stops the run at the first bad state. `SAMS_CHECKPOINT_DIR`, `SAMS_CHECKPOINT_DT` and
   `SAMS_RESTART` control checkpoints and restarts (`src/Checkpoint`).
 
@@ -41,7 +43,8 @@ the snapshots. `SAMS_DECOMPOSITION=0,1,1` splits the domain in x only.
 The problem is set at compile time in `src/InitialConditions/TwoFluidTests/TwoFluidTest.h` (`snowHillier2021Parameters`):
 the run length, snapshot interval, domain half-width `x_half` and number of cells `nx` (half domain `[0, x_half]`, with a
 symmetry plane through the current sheet at x = 0), the collisional coefficient `alpha0`, and the ionisation model
-(`ionisation_recombination`, `ionisation_potential`, `nlevel`, `nlevel_radiation`, `n0`).
+(`ionisation_recombination`, `ionisation_potential`, `nlevel`, `nlevel_radiation`, `n0`), and the remap energy
+corrections (`rke`, `rme`).
 
 | case | `ionisation_recombination` | `ionisation_potential` | `nlevel` | `nlevel_radiation` |
 |---|---|---|---|---|

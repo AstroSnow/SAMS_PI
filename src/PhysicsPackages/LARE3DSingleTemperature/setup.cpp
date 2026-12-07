@@ -249,7 +249,7 @@ namespace LARE
         {
             manager.allocate(data.delta_ke, Range(-1, nx + 2), Range(-1, ny + 2), Range(-1, nz + 2));
         }
-        // remap magnetic-energy correction (see endOfTimestep in shared_data.h)
+        if (data.rme) // remap magnetic-energy correction (see endOfTimestep in shared_data.h)
         {
             manager.allocate(data.delta_me, Range(-1, nx + 2), Range(-1, ny + 2), Range(-1, nz + 2));
         }
