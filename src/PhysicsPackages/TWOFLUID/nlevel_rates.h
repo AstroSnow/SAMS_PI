@@ -67,6 +67,29 @@ namespace nlevel
         return std::log10(v0) + (std::log10(v1) - std::log10(v0)) * t;
     }
 
+    // As log10_table, for a coefficient that contains the Boltzmann factor exp(-E/kT) (E [J]): collisional excitation
+    // (E = I_l - I_u), collisional ionisation and radiative recombination (E = I_l). log10 of such a rate is about
+    // -E/(kT ln 10), which is not linear in log T, so plain interpolation in log T undershoots between the table
+    // points: by up to ~4% for ground-state ionisation on the 0.06-dex grid (3.3% for its radiative recombination at
+    // 1e4 K). Here log10(value) + E/(kT ln 10), which varies slowly, is interpolated and the factor applied exactly.
+    template<typename T_grid, typename T_get>
+    inline double log10_table_boltz(const T_grid &grid_logT, double logT, double E, T_get value)
+    {
+        const auto lb = grid_logT.getLowerBound(0), ub = grid_logT.getUpperBound(0);
+        auto i0 = lb;
+        if (logT <= grid_logT(lb)) i0 = lb;
+        else if (logT >= grid_logT(ub)) i0 = ub - 1;
+        else { for (auto i = lb; i < ub; ++i) if (grid_logT(i) <= logT && logT < grid_logT(i + 1)) { i0 = i; break; } }
+        double t = (logT - grid_logT(i0)) / (grid_logT(i0 + 1) - grid_logT(i0));
+        t = std::fmin(std::fmax(t, 0.0), 1.0);   // the slowly varying part is not extrapolated beyond the table
+        const double v0 = value(i0), v1 = value(i0 + 1);
+        if (v0 <= 0.0 || v1 <= 0.0) return -HUGE_VAL;
+        const double b = E / (K_B * LN10);    // log10 of the Boltzmann factor is -b / T
+        const double f0 = std::log10(v0) + b / std::pow(10.0, grid_logT(i0));
+        const double f1 = std::log10(v1) + b / std::pow(10.0, grid_logT(i0 + 1));
+        return f0 + (f1 - f0) * t - b / std::pow(10.0, logT);
+    }
+
     inline double pow10_safe(double x) { return x < -300.0 ? 0.0 : (x > 300.0 ? 1.0e300 : std::pow(10.0, x)); }
 
     // log10 of the Saha factor Phi_l [m^3] at temperature T [K]
@@ -95,8 +118,8 @@ namespace nlevel
         const int off = ps.level_offset;
         for (int l = 1; l <= N_BOUND; ++l) {
             for (int u = l + 1; u <= N_BOUND; ++u) {
-                const double lq = log10_table(ps.grid_logT, logT, [&](auto it) { return ps.collisional_excitation_rates(it, l - off, u - off); });
                 const double dE = (E_ION_EV[l] - E_ION_EV[u]) * EV;
+                const double lq = log10_table_boltz(ps.grid_logT, logT, dE, [&](auto it) { return ps.collisional_excitation_rates(it, l - off, u - off); });
                 rates[l][u] = pow10_safe(log_ne + lq);
                 rates[u][l] = pow10_safe(log_ne + lq + std::log10(G_LEVEL[l] / G_LEVEL[u]) + dE / kT / LN10);
                 if (Rcol) { Rcol[l][u] = rates[l][u]; Rcol[u][l] = rates[u][l]; }
@@ -105,14 +128,14 @@ namespace nlevel
                     rates[u][l] += ps.radiative_de_excitation_rates(l - off, u - off);
                 }
             }
-            const double lS = log10_table(ps.grid_logT, logT, [&](auto it) { return ps.collisional_ionisation_rates(it, l - off); });
+            const double lS = log10_table_boltz(ps.grid_logT, logT, E_ION_EV[l] * EV, [&](auto it) { return ps.collisional_ionisation_rates(it, l - off); });
             const double lphi = log10_saha(l, T);
             rates[l][ION] = pow10_safe(log_ne + lS);
             rates[ION][l] = pow10_safe(2.0 * log_ne + lphi + lS);                 // three-body
             if (Rcol) { Rcol[l][ION] = rates[l][ION]; Rcol[ION][l] = rates[ION][l]; }
             if (rr) rr[l] = 0.0;
             if (radiation) {
-                const double lRR = log10_table(ps.grid_logT, logT, [&](auto it) { return ps.radiative_recombination_rates(it, l - off); });
+                const double lRR = log10_table_boltz(ps.grid_logT, logT, E_ION_EV[l] * EV, [&](auto it) { return ps.radiative_recombination_rates(it, l - off); });
                 rates[l][ION] += ps.radiative_ionisation_rates(l - off);
                 const double r = pow10_safe(log_ne + lphi + lRR);                   // radiative
                 rates[ION][l] += r;
