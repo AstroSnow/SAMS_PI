@@ -151,6 +151,17 @@ namespace LARE
                 resistive_effects(data);
             }
             data.dt = actual_dt; // Restore the original dt after sub-stepping
+
+            // resistive_effects used bx1, by1, bz1 as the copy of the face fields; the predictor needs them as
+            // the cell-centred field of the updated B (lagrangian_prepare computed it before the resistive step;
+            // Fortran LARE3D recomputes it here too)
+            auto bxl = data.bx, byl = data.by, bzl = data.bz, bx1 = data.bx1, by1 = data.by1, bz1 = data.bz1;
+            pw::applyKernel(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
+                bx1(ix, iy, iz) = 0.5 * (bxl(ix, iy, iz) + bxl(ix - 1, iy, iz));
+                by1(ix, iy, iz) = 0.5 * (byl(ix, iy, iz) + byl(ix, iy - 1, iz));
+                bz1(ix, iy, iz) = 0.5 * (bzl(ix, iy, iz) + bzl(ix, iy, iz - 1));
+            }, pw::Range(-1, data.nx + 2), pw::Range(-1, data.ny + 2), pw::Range(-1, data.nz + 2));
+            pw::fence();
         }
 
         this->predictor_step(data);
@@ -437,6 +448,23 @@ namespace LARE
 
         data.dt = dt1;
         data.dtr = data.dt;
+        if (data.resistiveMHD) {
+            // Explicit resistive diffusion is stable for eta dt / dx^2 below ~1/2 per direction; as Fortran LARE3D,
+            // dtr = dt_multiplier * min 0.2 dx_eff^2 / eta with 1/dx_eff^2 = sum 1/dx_i^2 (cautious: assumes
+            // uniform eta). The resistive step is sub-cycled to dtr. dtr is reduced over the MPI ranks, so every
+            // rank takes the same number of sub-steps (each has a halo exchange of B).
+            auto eta = data.eta, dxb = data.dxb, dyb = data.dyb, dzb = data.dzb;
+            const T_dataType tiny = 1.0e-300;
+            T_dataType dtr = data.dt_multiplier * pw::applyReduction(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
+                const T_dataType dxl = 1.0 / (1.0 / (dxb(ix) * dxb(ix)) + 1.0 / (dyb(iy) * dyb(iy)) + 1.0 / (dzb(iz) * dzb(iz)));
+                return 0.2 * dxl / pw::max(eta(ix, iy, iz), tiny);
+            }, LAMBDA(T_dataType & a, const T_dataType &b) { a = pw::min(a, b); }, data.largest_number,
+               Range(i0, data.nx), Range(0, data.ny), Range(0, data.nz));
+#ifdef USE_MPI
+            MPI_Allreduce(MPI_IN_PLACE, &dtr, 1, MPI_DOUBLE, MPI_MIN, this->harness.MPIManager.getComm());
+#endif
+            data.dtr = dtr;
+        }
     }
 
     template<typename T_EOS>
@@ -478,9 +506,17 @@ namespace LARE
     {
         using Range = pw::Range;
 
-        pw::assign(data.bx1, data.bx);
-        pw::assign(data.by1, data.by);
-        pw::assign(data.bz1, data.bz);
+        // Copy of the face fields before the update, over the range of bx1, by1, bz1 (-1..n+2; the face fields
+        // start at -2), as Fortran LARE3D's bx1 = bx(-1:nx+2, ...). (pw::assign copied between the two shapes.)
+        {
+            auto bxl = data.bx, byl = data.by, bzl = data.bz, bx1 = data.bx1, by1 = data.by1, bz1 = data.bz1;
+            pw::applyKernel(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
+                bx1(ix, iy, iz) = bxl(ix, iy, iz);
+                by1(ix, iy, iz) = byl(ix, iy, iz);
+                bz1(ix, iy, iz) = bzl(ix, iy, iz);
+            }, Range(-1, data.nx + 2), Range(-1, data.ny + 2), Range(-1, data.nz + 2));
+            pw::fence();
+        }
 
         rkstep(data);
         bstep(data);

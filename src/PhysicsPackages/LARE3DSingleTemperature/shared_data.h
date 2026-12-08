@@ -208,6 +208,9 @@ namespace LARE
         }
         
         void beforeStartOfTimestep(simulationData &data){
+            // eta for the resistive time step (set_dt, next): endOfTimestep computes it after each step, but the
+            // first step has none yet
+            if (data.resistiveMHD) eta_calc(data);
             lagrangian_prepare(data);
             if (data.energy_budget) budgetStage(data, budgetPoint::beforeStep);
         }
