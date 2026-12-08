@@ -100,7 +100,29 @@ namespace examples
             SAMS::T_dataType t_end = 100.0;
             SAMS::T_dataType x_half = 2000.0; // domain is [-x_half, x_half]
             SAMS::T_indexType nx = 200000; // dx = 0.02
+            // Uniform explicit (physical) resistivity of the plasma; 0: none (the reconnection is then numerical).
+            // PIP: flag_resi = 1, eta_0 = eta.
+            SAMS::T_dataType eta = 0.0;
         } sh21;
+
+        /**
+         * problem == "ff_resistive": resistive decay of a force-free field, to validate the explicit resistivity
+         * (LARE3DST resistiveMHD). Periodic in x on [0, L], uniform plasma at rest, B = B0 (0, cos kx, sin kx) with
+         * k = 2 pi nwave / L: |B| is uniform, so there is no force and no flow, and the field decays as
+         * exp(-eta k^2 t) while the Ohmic heat raises the plasma internal energy by the magnetic energy lost.
+         * The neutral fluid is uniform and at rest, with the two-fluid coupling off. Serial runs (the periodic x
+         * axis is not set up for an MPI split in x).
+         */
+        struct resistiveTestParameters {
+            SAMS::T_dataType eta = 1.0e-2;
+            SAMS::T_dataType L = 1.0;
+            SAMS::T_indexType nx = 128;
+            int nwave = 1;
+            SAMS::T_dataType B0 = 1.0;
+            SAMS::T_dataType beta = 1.0;    // plasma pressure beta B0^2 / 2
+            SAMS::T_dataType t_end = 2.0;
+            SAMS::T_dataType dt_snapshots = 0.2;
+        } ffr;
 
         /**
          * problem == "symmetric_pulse": a mirror-symmetry test that exercises the same physics as

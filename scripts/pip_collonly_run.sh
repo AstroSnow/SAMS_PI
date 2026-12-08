@@ -14,11 +14,12 @@
 #   later has the corrected collisional rates); with it FLAG_IR_TYPE=0 includes the level energy terms.
 #   N_NORM (n_norm: the reference ELECTRON density; m^-3 for the n-level model, but cm^-3 for the empirical
 #   rates (PIP multiplies by 1e6 there); default: leave setting.txt's), FLAG_RAD (default 0: no radiative rates),
-#   FLAG_PHOTO (flag_photo_heat, default 0), NLEVELS (nlevels, bound levels of the n-level model: 5; default: leave).
+#   FLAG_PHOTO (flag_photo_heat, default 0), NLEVELS (nlevels, bound levels of the n-level model: 5; default: leave),
+#   ETA (uniform resistivity: flag_resi = 1, eta_0 = ETA; default: none).
 set -euo pipefail
 SRC=$(cd "$1" && pwd); XH=$2; IX=$3; NAME=$4; ORDER=${5:-1}; NP=${6:-1}
 TEND=${TEND:-100.0}; DTOUT=${DTOUT:-10.0}; COL=${COL:-1.0}; FLAG_IR=${FLAG_IR:-0}; FLAG_IR_TYPE=${FLAG_IR_TYPE:-0}
-N_NORM=${N_NORM:-}; FLAG_RAD=${FLAG_RAD:-0}; FLAG_PHOTO=${FLAG_PHOTO:-0}; NLEVELS=${NLEVELS:-}
+N_NORM=${N_NORM:-}; FLAG_RAD=${FLAG_RAD:-0}; FLAG_PHOTO=${FLAG_PHOTO:-0}; NLEVELS=${NLEVELS:-}; ETA=${ETA:-}
 D=$(pwd)/pip_$NAME
 rm -rf "$D"; mkdir -p "$D"
 cp "$SRC"/*.f90 "$SRC"/Makefile "$SRC"/setting.txt "$D"/
@@ -43,10 +44,12 @@ sed -i -E "s/^[0-9]+:flag_rad;/${FLAG_RAD}:flag_rad;/" setting.txt
 sed -i -E "s/^[0-9]+:flag_photo_heat;/${FLAG_PHOTO}:flag_photo_heat;/" setting.txt
 [ -n "$N_NORM" ] && sed -i -E "s/^[0-9.eEd+-]+ *:n_norm;/${N_NORM}  :n_norm;/" setting.txt
 [ -n "$NLEVELS" ] && sed -i -E "s/^[0-9]+:nlevels;/${NLEVELS}:nlevels;/" setting.txt
+# ETA: uniform resistivity (flag_resi = 1, eta_0 = ETA); default: none
+if [ -n "$ETA" ]; then sed -i -E "s/^[0-9]+:flag_resi;/1:flag_resi;/; s/^[0-9.eEd+-]+:eta_0;/${ETA}:eta_0;/" setting.txt; fi
 sed -i -E "s/^[0-9.eEd+-]+ *:col;.*/${COL}:col; alpha0/" setting.txt
 sed -i -E "s/^[0-9]+:s_order;.*/${ORDER}:s_order;order of space for HLL branch (1, 2)/" setting.txt
 sed -i -E "s/^[0-9]+ +:mpi_x;.*/${NP}     :mpi_x;node number for x-direction/" setting.txt
-for k in ix dtout tend flag_IR flag_IR_type flag_col s_order mpi_x flag_rad flag_photo_heat n_norm nlevels; do grep -E "^[^;]*:${k};" setting.txt; done
+for k in ix dtout tend flag_IR flag_IR_type flag_col s_order mpi_x flag_rad flag_photo_heat n_norm nlevels flag_resi eta_0; do grep -E "^[^;]*:${k};" setting.txt; done
 grep -E ":col;" setting.txt
 # --- build (serial make: the Fortran modules must be compiled in order) and run
 make FC=h5pfc > build.log 2>&1 || { tail -20 build.log; exit 1; }

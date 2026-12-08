@@ -21,7 +21,9 @@ namespace examples
             //std::shared_ptr<SAMS::boundaryConditions> mirrorBC = std::make_shared<SAMS::simpleMirrorBC<SAMS::T_dataType, 3>>(varDef);
             //varDef.addBoundaryCondition(0, mirrorBC);
             std::shared_ptr<SAMS::boundaryConditions> freeBC = std::make_shared<SAMS::simpleZeroGradientBC<SAMS::T_dataType, 3>>(varDef);
-            if (sh21.half_domain && problem == "snow_hillier_2021") {
+            if (problem == "ff_resistive") {
+                varDef.addBoundaryCondition(0, periodicBC);   // periodic in x as well
+            } else if (sh21.half_domain && problem == "snow_hillier_2021") {
                 // Lower x edge: symmetry plane through the current sheet; upper x edge: open
                 int faceDim = -1;
                 const SAMS::T_dataType parity = sheetMirrorParity(varName, faceDim);
@@ -110,6 +112,41 @@ namespace examples
 
             // Per-operator energy budget of the plasma (diagnostic; see LARE3DSingleTemperature/energyBudget.cpp)
             data.energy_budget = false;
+
+            // Uniform explicit resistivity (sh21.eta > 0; PIP flag_resi = 1): the anomalous part is switched off
+            if (problem == "snow_hillier_2021" && sh21.eta > 0.0) {
+                data.resistiveMHD = true;
+                data.eta_background = sh21.eta;
+                data.eta0 = 0.0;
+                data.j_max = data.largest_number;
+                printf("snow_hillier_2021: uniform resistivity eta = %g\n", static_cast<double>(sh21.eta));
+            }
+
+            if (problem == "ff_resistive") {
+                data.t_end = ffr.t_end;
+                data.dt_snapshots = ffr.dt_snapshots;
+                data.nx = ffr.nx;
+                data.x_min = 0.0;
+                data.x_max = ffr.L;
+                data.y_max = (data.x_max - data.x_min) * data.ny / data.nx;
+                data.z_max = (data.x_max - data.x_min) * data.nz / data.nx;
+                data.resistiveMHD = true;
+                data.eta_background = ffr.eta;
+                data.eta0 = 0.0;
+                data.j_max = data.largest_number;
+                // the neutrals do not interact with the plasma
+                plasma_source.collisions = false;
+                plasma_source.ion_rec_empirical = false;
+                plasma_source.ion_rec_nlevel = false;
+                plasma_source.ionisation_potential = false;
+                plasma_source.rho_ref = 2.0;
+                plasma_source.P_ref = ffr.beta * ffr.B0 * ffr.B0;   // plasma + neutral pressure of the initial state
+                plasma_source_ptr = &plasma_source;
+                printf("ff_resistive: force-free field B0 = %g, k = 2 pi %d / %g, eta = %g, %lld cells: decay rate eta k^2 = %g\n",
+                       static_cast<double>(ffr.B0), ffr.nwave, static_cast<double>(ffr.L), static_cast<double>(ffr.eta),
+                       static_cast<long long>(ffr.nx),
+                       static_cast<double>(ffr.eta * std::pow(2.0 * 3.14159265358979323846 * ffr.nwave / ffr.L, 2)));
+            }
 
             if (problem == "snow_hillier_2021" || problem == "symmetric_pulse") {
                 // Run length and grid
@@ -517,6 +554,35 @@ namespace examples
                     rho.getRange(0), rho.getRange(1), rho.getRange(2));
             }
             //////////////////////////////////////////////////////////////////////////////
+            if (problem == "ff_resistive") {
+                pw::portableArray<SAMS::T_dataType, 3> rho, bx, by, bz, energy, rho_n, energy_neutral;
+                pw::portableArray<SAMS::T_dataType, 1> xc, yc, zc;
+                auto &axisRegistry = harnessRef.axisRegistry;
+                axisRegistry.fillPPLocalAxis("X", xc, SAMS::staggerType::CENTRED);
+                auto &varRegistry = harnessRef.variableRegistry;
+                varRegistry.fillPPArray("rho", rho);
+                varRegistry.fillPPArray("bx", bx);
+                varRegistry.fillPPArray("by", by);
+                varRegistry.fillPPArray("bz", bz);
+                varRegistry.fillPPArray("energy_ion", energy);
+                varRegistry.fillPPArray("LARENF/rho", rho_n);
+                varRegistry.fillPPArray("LARENF/energy", energy_neutral);
+                const SAMS::T_dataType k = 2.0 * 3.14159265358979323846 * ffr.nwave / ffr.L, B0 = ffr.B0;
+                const SAMS::T_dataType p = 0.5 * ffr.beta * B0 * B0;
+                const SAMS::T_dataType e_p = p / (data.gas_gamma - 1.0), e_n = p / (dataNeutral.gas_gamma - 1.0);
+                // B_y and B_z are cell-centred in x (staggered in y and z only), so they use the cell centres
+                pw::applyKernel(LAMBDA(SAMS::T_indexType ix, SAMS::T_indexType iy, SAMS::T_indexType iz) {
+                    rho(ix, iy, iz) = 1.0;
+                    rho_n(ix, iy, iz) = 1.0;
+                    energy(ix, iy, iz) = e_p;
+                    energy_neutral(ix, iy, iz) = e_n;
+                    by(ix, iy, iz) = B0 * std::cos(k * xc(ix));
+                    bz(ix, iy, iz) = B0 * std::sin(k * xc(ix));
+                }, rho.getRange(0), rho.getRange(1), rho.getRange(2));
+                pw::applyKernel(LAMBDA(SAMS::T_indexType ix, SAMS::T_indexType iy, SAMS::T_indexType iz) {
+                    bx(ix, iy, iz) = 0.0;
+                }, bx.getRange(0), bx.getRange(1), bx.getRange(2));
+            }
             if (problem =="sedov"){
                 // Brio & Wu Shock tube
                 printf("Sedov-Taylor Expansion \n");

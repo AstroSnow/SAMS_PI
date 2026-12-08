@@ -24,6 +24,9 @@
 #             NLEVEL_RAD [on] (n-level radiative rates; off: collisional rates only)
 #             NLEVEL_BALANCE [off] (n-level with IPOT: constant heating balancing the initial loss per cell)
 #             (with NLEVEL, IPOT switches the n-level energy terms)
+#   Resistivity ETA [0] (uniform explicit resistivity of the current sheet; PIP flag_resi = 1, eta_0)
+#   Test      PROBLEM [snow_hillier_2021]; ff_resistive (force-free field decaying by resistivity, periodic, serial):
+#             FF_ETA [1e-2] FF_NX [128] FF_NWAVE [1] FF_T_END [2] FF_DTS [0.2]
 #   Checks    CHECK_SE [off] (source energy check; 1 rank only)  CHECK_SE_EVERY [500] (steps between its reports)
 #   Build     BUILD_DIR [<repo>/build-hpc]  USE_PETSC [OFF]  USE_NETCDF [OFF] (only ion_rec_nlevel needs it)  JOBS [8]  CMAKE_EXTRA [] (e.g. "-DCMAKE_CXX_FLAGS=-march=znver2")
 #
@@ -67,7 +70,14 @@ edit(H, [("SAMS::T_dataType t_end = 100.0;", f"SAMS::T_dataType t_end = {e('T_EN
          ("bool nlevel_local_implicit = true;", f"bool nlevel_local_implicit = {tf(on('NLEVEL_IMPL'))};"),
          ("bool nlevel_test_advection = false;", f"bool nlevel_test_advection = {tf(on('NLEVEL_ADVTEST', 'off'))};"),
          ("bool nlevel_balance_heating = false;", f"bool nlevel_balance_heating = {tf(on('NLEVEL_BALANCE', 'off'))};"),
-         ("bool nlevel_radiation = true;", f"bool nlevel_radiation = {tf(on('NLEVEL_RAD'))};")])
+         ("bool nlevel_radiation = true;", f"bool nlevel_radiation = {tf(on('NLEVEL_RAD'))};"),
+         ('const std::string problem = "snow_hillier_2021";', f'const std::string problem = "{e("PROBLEM", "snow_hillier_2021")}";'),
+         ("SAMS::T_dataType eta = 0.0;", f"SAMS::T_dataType eta = {e('ETA', '0.0')};"),
+         ("SAMS::T_dataType eta = 1.0e-2;", f"SAMS::T_dataType eta = {e('FF_ETA', '1.0e-2')};"),
+         ("SAMS::T_indexType nx = 128;", f"SAMS::T_indexType nx = {e('FF_NX', '128')};"),
+         ("int nwave = 1;", f"int nwave = {e('FF_NWAVE', '1')};"),
+         ("SAMS::T_dataType t_end = 2.0;", f"SAMS::T_dataType t_end = {e('FF_T_END', '2.0')};"),
+         ("SAMS::T_dataType dt_snapshots = 0.2;", f"SAMS::T_dataType dt_snapshots = {e('FF_DTS', '0.2')};")])
 edit(C, [("data.visc1 = 0.1;  // was 0.8", f"data.visc1 = {e('VISC1', '0.1')};  // was 0.8"),
          ("            data.visc2 = 1.0;\n", f"            data.visc2 = {e('VISC2', '1.0')};\n"),
          ("data.dt_snapshots = data.t_end / 10;", f"data.dt_snapshots = {e('DTS', '10.0')};"),
@@ -131,7 +141,7 @@ mkdir -p "$(dirname "$out")"
 cp "$BUILD_DIR/sams" "$out"
 {
     echo "built $(date -u +%Y-%m-%dT%H:%M:%SZ) from $VERSION"
-    for k in ALPHA0 X_HALF NX HALF T_END DTS RKE_P RKE_N RME VFH VISC1 VISC2 IR IPOT NLEVEL N0 NLEVEL_SUB NLEVEL_IMPL NLEVEL_ADVTEST NLEVEL_BALANCE NLEVEL_RAD IMPLICIT CHECK_SE CHECK_SE_EVERY USE_PETSC USE_NETCDF CMAKE_EXTRA; do
+    for k in PROBLEM ALPHA0 X_HALF NX HALF T_END DTS ETA RKE_P RKE_N RME VFH VISC1 VISC2 IR IPOT NLEVEL N0 NLEVEL_SUB NLEVEL_IMPL NLEVEL_ADVTEST NLEVEL_BALANCE NLEVEL_RAD IMPLICIT CHECK_SE CHECK_SE_EVERY FF_ETA FF_NX FF_NWAVE FF_T_END FF_DTS USE_PETSC USE_NETCDF CMAKE_EXTRA; do
         echo "$k=${!k-default}"
     done
 } > "$out.config"
