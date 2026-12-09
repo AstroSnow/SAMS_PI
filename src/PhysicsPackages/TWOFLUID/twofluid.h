@@ -206,6 +206,14 @@ namespace TWOFLUID
         // where in x it happens. Serial runs only (no MPI reduction). Host loops: OpenMP builds only.
         bool check_source_energy=false;
         int check_source_energy_every=500;
+        // Diagnostic (off by default): the explicit source half-steps' energy changes split by term and fluid,
+        // accumulated per x index and printed every source_budget_dt (sheet 0 < x < 0.2, 0 < x < 2, whole domain):
+        // collisional thermal exchange, frictional heating (collisional and ionisation/recombination parts),
+        // thermal energy carried by the ionised/recombined mass, the ionisation-potential / n-level level-energy
+        // term, the kinetic-energy change of each fluid, and the closure of each fluid's internal energy.
+        // Serial runs only (no MPI reduction). Host loops: OpenMP builds only.
+        bool source_budget=false;
+        double source_budget_dt=1.0;
         
 	bool implicit=false; // flag for using the implicit solvers from PETSc
         // Start-up time step: the first step is startup_dt_fraction times the step the CFL and source
@@ -336,6 +344,128 @@ namespace TWOFLUID
                     const double v2p = data.vx(ix, iy, iz) * data.vx(ix, iy, iz) + data.vy(ix, iy, iz) * data.vy(ix, iy, iz) + data.vz(ix, iy, iz) * data.vz(ix, iy, iz);
                     const double v2n = dn.vx(ix, iy, iz) * dn.vx(ix, iy, iz) + dn.vy(ix, iy, iz) * dn.vy(ix, iy, iz) + dn.vz(ix, iy, iz) * dn.vz(ix, iy, iz);
                     ekin[ix] += w * 0.0625 * (mp * v2p + mn * v2n);   // (1/8 of the 8-cell mass) * |v|^2 / 2
+                }
+            }
+            // source_budget state: per x index (cells 1..nx; vertex i is booked to index i), cumulative over all
+            // explicit source half-steps
+            enum { SB_TE, SB_FCOL_P, SB_FCOL_N, SB_FIR_P, SB_FIR_N, SB_IRX_P, SB_IRX_N, SB_POT,
+                   SB_KIN_P, SB_KIN_N, SB_INT_P, SB_INT_N,
+                   SB_CC, SB_CIR_P, SB_CIR_N,   // the cell-centred friction formula's heat (per fluid; IR part per fluid)
+                   SB_N };
+            std::vector<double> sb[SB_N];
+            std::vector<double> sb_kin0p, sb_kin0n, sb_int0p, sb_int0n;
+            double sb_next = -1.0; long long sb_halfsteps = 0;
+            void sourceBudgetVertexKE(LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dn,
+                                      std::vector<double> &kp, std::vector<double> &kn) {
+                const T_indexType nx = data.nx, ny = data.ny, nz = data.nz;
+                kp.assign(static_cast<size_t>(nx + 2), 0.0); kn.assign(static_cast<size_t>(nx + 2), 0.0);
+                for (T_indexType iz = 1; iz <= nz; ++iz) for (T_indexType iy = 1; iy <= ny; ++iy) for (T_indexType ix = 0; ix <= nx; ++ix) {
+                    double mp = 0.0, mn = 0.0;
+                    for (int a = 0; a <= 1; ++a) for (int b = 0; b <= 1; ++b) for (int c = 0; c <= 1; ++c) {
+                        mp += data.rho(ix + a, iy + b, iz + c) * data.cv(ix + a, iy + b, iz + c);
+                        mn += dn.rho(ix + a, iy + b, iz + c) * data.cv(ix + a, iy + b, iz + c);
+                    }
+                    const double w = (ix == 0 || ix == nx) ? 0.5 : 1.0;
+                    kp[ix] += w * 0.0625 * mp * (data.vx(ix, iy, iz) * data.vx(ix, iy, iz) + data.vy(ix, iy, iz) * data.vy(ix, iy, iz) + data.vz(ix, iy, iz) * data.vz(ix, iy, iz));
+                    kn[ix] += w * 0.0625 * mn * (dn.vx(ix, iy, iz) * dn.vx(ix, iy, iz) + dn.vy(ix, iy, iz) * dn.vy(ix, iy, iz) + dn.vz(ix, iy, iz) * dn.vz(ix, iy, iz));
+                }
+            }
+            void sourceBudgetInternal(LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dn,
+                                      std::vector<double> &ep, std::vector<double> &en) {
+                const T_indexType nx = data.nx, ny = data.ny, nz = data.nz;
+                ep.assign(static_cast<size_t>(nx + 2), 0.0); en.assign(static_cast<size_t>(nx + 2), 0.0);
+                for (T_indexType iz = 1; iz <= nz; ++iz) for (T_indexType iy = 1; iy <= ny; ++iy) for (T_indexType ix = 1; ix <= nx; ++ix) {
+                    ep[ix] += data.rho(ix, iy, iz) * data.energy_ion(ix, iy, iz) * data.cv(ix, iy, iz);
+                    en[ix] += dn.rho(ix, iy, iz) * dn.energy(ix, iy, iz) * data.cv(ix, iy, iz);
+                }
+            }
+            // Before the update (the sources of this half-step are set): book the cell terms, measure the state
+            void sourceBudgetBefore(LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dn,
+                                    const data_two_fluid_source &ps) {
+                const T_indexType nx = data.nx, ny = data.ny, nz = data.nz;
+                for (int k = 0; k < SB_N; ++k) if (sb[k].empty()) sb[k].assign(static_cast<size_t>(nx + 2), 0.0);
+                const double sdt = ps.substep_dt;
+                const bool ir_on = ps.ion_rec_empirical || ps.ion_rec_nlevel;
+                const bool pot_on = ps.ionisation_potential && ir_on;
+                for (T_indexType iz = 1; iz <= nz; ++iz) for (T_indexType iy = 1; iy <= ny; ++iy) for (T_indexType ix = 1; ix <= nx; ++ix) {
+                    const double cv = data.cv(ix, iy, iz), rp = data.rho(ix, iy, iz), rn = dn.rho(ix, iy, iz);
+                    const double ep = data.energy_ion(ix, iy, iz), en = dn.energy(ix, iy, iz);
+                    const double rp1 = rp + sdt * ps.source_mass(ix, iy, iz), rn1 = rn + sdt * ps.source_mass_n(ix, iy, iz);
+                    // collisional thermal exchange (energy density), as get_collisional_source_terms
+                    const double Tp = data.gas_gamma * ep * (data.gas_gamma - 1.0) / 2.0, Tn = dn.gas_gamma * en * (dn.gas_gamma - 1.0);
+                    const double te = sdt * ps.ac(ix, iy, iz) * rp * rn * (Tn / dn.gas_gamma - Tp / data.gas_gamma) / (data.gas_gamma - 1.0);
+                    const double pot = pot_on ? sdt * (ps.ion_heating(ix, iy, iz) + ps.ion_loss(ix, iy, iz)) : 0.0;
+                    // thermal energy carried by the exchanged mass: the exchange source plus the mass change at the old eps
+                    const double xp = ir_on ? rp1 * sdt * ps.source_energy_exch(ix, iy, iz) + (rp1 - rp) * ep : 0.0;
+                    const double xn = ir_on ? rn1 * sdt * ps.source_energy_n_exch(ix, iy, iz) + (rn1 - rn) * en : 0.0;
+                    // whole cell update of each fluid's internal energy density; the remainder is cell-centred friction
+                    const double dp = rp1 * (ep + sdt * ps.source_energy(ix, iy, iz)) - rp * ep;
+                    const double dnn = rn1 * (en + sdt * ps.source_energy_n(ix, iy, iz)) - rn * en;
+                    sb[SB_TE][ix] += cv * te; sb[SB_POT][ix] += cv * pot;
+                    sb[SB_IRX_P][ix] += cv * xp; sb[SB_IRX_N][ix] += cv * xn;
+                    // cell-centred friction (vertex_frictional_heating off); its collisional and IR parts are not separated
+                    sb[SB_FCOL_P][ix] += cv * (dp - te - pot - xp);
+                    sb[SB_FCOL_N][ix] += cv * (dnn + te - xn);
+                    // what the cell-centred formula gives (get_collisional_source_terms and get_ion_rec_source_terms
+                    // with vertex_frictional_heating off): |v_D|^2 from the 8-vertex averages of each velocity
+                    double vd2 = 0.0;
+                    {
+                        double ap[3] = {0, 0, 0}, an[3] = {0, 0, 0};
+                        for (int a = 0; a <= 1; ++a) for (int b = 0; b <= 1; ++b) for (int c = 0; c <= 1; ++c) {
+                            ap[0] += data.vx(ix - a, iy - b, iz - c); ap[1] += data.vy(ix - a, iy - b, iz - c); ap[2] += data.vz(ix - a, iy - b, iz - c);
+                            an[0] += dn.vx(ix - a, iy - b, iz - c);   an[1] += dn.vy(ix - a, iy - b, iz - c);   an[2] += dn.vz(ix - a, iy - b, iz - c);
+                        }
+                        for (int d = 0; d < 3; ++d) { const double dv = 0.125 * (an[d] - ap[d]); vd2 += dv * dv; }
+                    }
+                    sb[SB_CC][ix] += cv * sdt * ps.ac(ix, iy, iz) * rp * rn * 0.5 * vd2;
+                    if (ir_on) {
+                        sb[SB_CIR_P][ix] += cv * sdt * ps.gm_ion(ix, iy, iz) * rn * 0.5 * vd2;
+                        sb[SB_CIR_N][ix] += cv * sdt * ps.gm_rec(ix, iy, iz) * rp * 0.5 * vd2;
+                    }
+                }
+                sourceBudgetVertexKE(data, dn, sb_kin0p, sb_kin0n);
+                sourceBudgetInternal(data, dn, sb_int0p, sb_int0n);
+            }
+            // After the update: vertex friction heat (fcol: collisional share per fluid; fhp, fhn: whole heat per
+            // fluid; null without vertex_frictional_heating), kinetic and internal changes
+            void sourceBudgetAfter(LARE::LARE3DST<T_EOS>::simulationData &data, LARE::LARE3DNF<T_EOS>::simulationData &dn,
+                                   const LARE::volumeArray *fcol, const LARE::volumeArray *fhp, const LARE::volumeArray *fhn) {
+                const T_indexType nx = data.nx, ny = data.ny, nz = data.nz;
+                if (fcol) for (T_indexType iz = 1; iz <= nz; ++iz) for (T_indexType iy = 1; iy <= ny; ++iy) for (T_indexType ix = 1; ix <= nx; ++ix) {
+                    const double c = (*fcol)(ix, iy, iz);
+                    sb[SB_FCOL_P][ix] += c; sb[SB_FCOL_N][ix] += c;
+                    sb[SB_FIR_P][ix] += (*fhp)(ix, iy, iz) - c; sb[SB_FIR_N][ix] += (*fhn)(ix, iy, iz) - c;
+                }
+                std::vector<double> kp, kn, ep, en;
+                sourceBudgetVertexKE(data, dn, kp, kn); sourceBudgetInternal(data, dn, ep, en);
+                for (size_t i = 0; i < kp.size(); ++i) {
+                    sb[SB_KIN_P][i] += kp[i] - sb_kin0p[i]; sb[SB_KIN_N][i] += kn[i] - sb_kin0n[i];
+                    sb[SB_INT_P][i] += ep[i] - sb_int0p[i]; sb[SB_INT_N][i] += en[i] - sb_int0n[i];
+                }
+                ++sb_halfsteps;
+            }
+            void sourceBudgetPrint(LARE::LARE3DST<T_EOS>::simulationData &data, const data_two_fluid_source &ps, double time) {
+                if (sb[0].empty()) return;
+                if (sb_next < 0.0) sb_next = ps.source_budget_dt;
+                if (time < sb_next * (1.0 - 1e-12)) return;
+                while (sb_next <= time * (1.0 + 1e-12)) sb_next += ps.source_budget_dt;
+                const double xr[4] = {0.2, 0.6, 2.0, 1e300};
+                const char *nm[4] = {"sheet 0<x<0.2", "0<x<0.6", "0<x<2", "whole domain"};
+                const double area = static_cast<double>((data.yb(data.ny) - data.yb(0)) * (data.zb(data.nz) - data.zb(0)));
+                printf("\nSOURCE BUDGET t = %.6e after %lld half-steps (energy per unit y-z area, cumulative)\n", time, sb_halfsteps);
+                for (int r = 0; r < 4; ++r) {
+                    double s[SB_N] = {0};
+                    for (T_indexType ix = 0; ix <= data.nx; ++ix)
+                        if (ix == 0 || static_cast<double>(data.xc(ix)) < xr[r]) for (int k = 0; k < SB_N; ++k) s[k] += sb[k][ix] / area;
+                    const double cp = s[SB_INT_P] - (s[SB_TE] + s[SB_FCOL_P] + s[SB_FIR_P] + s[SB_IRX_P] + s[SB_POT]);
+                    const double cn = s[SB_INT_N] - (-s[SB_TE] + s[SB_FCOL_N] + s[SB_FIR_N] + s[SB_IRX_N]);
+                    printf("  %-14s plasma : thermal exch %+.5e friction col %+.5e IR %+.5e  IR mass heat %+.5e  potential %+.5e | dEint %+.5e (closure %+.2e)  dEkin %+.5e\n",
+                           nm[r], s[SB_TE], s[SB_FCOL_P], s[SB_FIR_P], s[SB_IRX_P], s[SB_POT], s[SB_INT_P], cp, s[SB_KIN_P]);
+                    printf("  %-14s neutral: thermal exch %+.5e friction col %+.5e IR %+.5e  IR mass heat %+.5e                     | dEint %+.5e (closure %+.2e)  dEkin %+.5e\n",
+                           "", -s[SB_TE], s[SB_FCOL_N], s[SB_FIR_N], s[SB_IRX_N], s[SB_INT_N], cn, s[SB_KIN_N]);
+                    printf("  %-14s cell-centred friction formula: col %+.5e per fluid, IR plasma %+.5e neutral %+.5e"
+                           "  (applied friction - formula: plasma %+.5e neutral %+.5e)\n", "", s[SB_CC], s[SB_CIR_P], s[SB_CIR_N],
+                           s[SB_FCOL_P] + s[SB_FIR_P] - s[SB_CC] - s[SB_CIR_P], s[SB_FCOL_N] + s[SB_FIR_N] - s[SB_CC] - s[SB_CIR_N]);
                 }
             }
             const data_two_fluid_source *se_ps = nullptr;   // for the n-level potential energy in sourceEnergyMeasure
@@ -655,6 +785,7 @@ namespace TWOFLUID
                     apply_two_fluid_source(data,dataNeutral,plasma_source);
                     if (plasma_source.check_source_energy) sourceEnergyAfter(data, dataNeutral, plasma_source, timeData);
                 }
+                if (plasma_source.source_budget) sourceBudgetPrint(data, plasma_source, timeData.time);
                 if (plasma_source.check_conservation) {checkConservation(data,dataNeutral,oldData);};
                 if (plasma_source.watch_state) { watchState(data,dataNeutral,plasma_source,"after the second source half-step",timeData.time,true); }
                 if (plasma_source.symmetry_check) { symmetryCheck(data,dataNeutral,plasma_source,timeData.step,timeData.time,"after source half-step 2",false); }

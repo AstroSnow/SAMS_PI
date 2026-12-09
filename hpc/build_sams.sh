@@ -27,7 +27,9 @@
 #   Resistivity ETA [0] (uniform explicit resistivity of the current sheet; PIP flag_resi = 1, eta_0)
 #   Test      PROBLEM [snow_hillier_2021]; ff_resistive (force-free field decaying by resistivity, periodic, serial):
 #             FF_ETA [1e-2] FF_NX [128] FF_NWAVE [1] FF_T_END [2] FF_DTS [0.2]
-#   Checks    CHECK_SE [off] (source energy check; 1 rank only)  CHECK_SE_EVERY [500] (steps between its reports)
+#   Checks    CHECK_SE [off] (source energy check; 1 rank only)  EBUDGET [off] (plasma energy budget per operator, printed
+#             every DTS; 1 rank only)  SBUDGET [off] (two-fluid source energy by term and fluid, every DTS; 1 rank only)
+#              CHECK_SE_EVERY [500] (steps between its reports)
 #   Build     BUILD_DIR [<repo>/build-hpc]  USE_PETSC [OFF]  USE_NETCDF [OFF] (only ion_rec_nlevel needs it)  JOBS [8]  CMAKE_EXTRA [] (e.g. "-DCMAKE_CXX_FLAGS=-march=znver2")
 #
 # Example (the long run: L = 10000, dx = 0.2, t = 10000, a snapshot every 100):
@@ -85,13 +87,15 @@ edit(C, [("data.visc1 = 0.1;  // was 0.8", f"data.visc1 = {e('VISC1', '0.1')};  
          ("            dataNeutral.rke = data.rke;\n", f"            dataNeutral.rke = {tf(on('RKE_N'))};\n"),
          ("            data.rke_3d_fix = false;\n", f"            data.rke_3d_fix = {tf(on('RKE_P'))};\n"),
          ("            dataNeutral.rke_3d_fix = data.rke_3d_fix;\n", f"            dataNeutral.rke_3d_fix = {tf(on('RKE_N'))};\n"),
-         ("            data.energy_budget = false;\n", f"            data.energy_budget = false;\n            data.rme = {tf(on('RME'))};\n"),
+         ("            data.energy_budget = false;\n", f"            data.energy_budget = {tf(on('EBUDGET', 'off'))};\n            data.rme = {tf(on('RME'))};\n"),
          ("                plasma_source.alpha0 = sh21.alpha0;\n",
           f"                plasma_source.alpha0 = sh21.alpha0;\n"
           f"                plasma_source.vertex_frictional_heating = {tf(on('VFH'))};\n"
           f"                plasma_source.implicit = {tf(on('IMPLICIT', 'off'))};\n"
           f"                plasma_source.check_source_energy = {tf(on('CHECK_SE', 'off'))};\n"
-          f"                plasma_source.check_source_energy_every = {e('CHECK_SE_EVERY', '500')};\n")])
+          f"                plasma_source.check_source_energy_every = {e('CHECK_SE_EVERY', '500')};\n"
+          f"                plasma_source.source_budget = {tf(on('SBUDGET', 'off'))};\n"
+          f"                plasma_source.source_budget_dt = {e('DTS', '10.0')};\n")])
 PY
 
 # The compiler must handle C++20 (concepts, <filesystem>): check in a few seconds before a long build
@@ -141,7 +145,7 @@ mkdir -p "$(dirname "$out")"
 cp "$BUILD_DIR/sams" "$out"
 {
     echo "built $(date -u +%Y-%m-%dT%H:%M:%SZ) from $VERSION"
-    for k in PROBLEM ALPHA0 X_HALF NX HALF T_END DTS ETA RKE_P RKE_N RME VFH VISC1 VISC2 IR IPOT NLEVEL N0 NLEVEL_SUB NLEVEL_IMPL NLEVEL_ADVTEST NLEVEL_BALANCE NLEVEL_RAD IMPLICIT CHECK_SE CHECK_SE_EVERY FF_ETA FF_NX FF_NWAVE FF_T_END FF_DTS USE_PETSC USE_NETCDF CMAKE_EXTRA; do
+    for k in PROBLEM ALPHA0 X_HALF NX HALF T_END DTS ETA RKE_P RKE_N RME VFH VISC1 VISC2 EBUDGET SBUDGET IR IPOT NLEVEL N0 NLEVEL_SUB NLEVEL_IMPL NLEVEL_ADVTEST NLEVEL_BALANCE NLEVEL_RAD IMPLICIT CHECK_SE CHECK_SE_EVERY FF_ETA FF_NX FF_NWAVE FF_T_END FF_DTS USE_PETSC USE_NETCDF CMAKE_EXTRA; do
         echo "$k=${!k-default}"
     done
 } > "$out.config"

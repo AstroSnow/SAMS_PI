@@ -344,6 +344,9 @@ namespace TWOFLUID
             const bool vfh = plasma_source.vertex_frictional_heating;
             const bool ir_on = plasma_source.ion_rec_empirical || plasma_source.ion_rec_nlevel;
             const SAMS::T_dataType sdt = plasma_source.substep_dt;
+            const bool sbud = plasma_source.source_budget;
+            if (sbud) { portableWrapper::fence(); sourceBudgetBefore(data, dataNeutral, plasma_source); }
+            LARE::volumeArray sb_fcol, sb_fhp, sb_fhn;   // source_budget: vertex friction heat per cell (vfh only)
             // Energy-conserving frictional heating (see twofluid.h), part 1: vertex masses m_v = 1/8 sum rho cv
             // BEFORE this half-step, and (with ionisation/recombination) the plasma share of the IR heating,
             // Gamma_ion rho_n / (Gamma_ion rho_n + Gamma_rec rho_p) at the vertex
@@ -396,6 +399,10 @@ namespace TWOFLUID
                 fhManager.allocate(fheat_n, Range(-1, data.nx + 2), Range(-1, data.ny + 2), Range(-1, data.nz + 2));
                 portableWrapper::assign(fheat_p, 0.0);
                 portableWrapper::assign(fheat_n, 0.0);
+                if (sbud) {
+                    fhManager.allocate(sb_fcol, Range(-1, data.nx + 2), Range(-1, data.ny + 2), Range(-1, data.nz + 2));
+                    portableWrapper::assign(sb_fcol, 0.0);
+                }
                 portableWrapper::applyKernel(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
                     const SAMS::T_dataType mp0 = m0p(ix,iy,iz), mn0 = m0n(ix,iy,iz);
                     SAMS::T_dataType mp1 = mp0, mn1 = mn0;
@@ -429,6 +436,7 @@ namespace TWOFLUID
                     for (int a = 0; a <= 1; ++a) for (int b = 0; b <= 1; ++b) for (int c = 0; c <= 1; ++c) {
                         portableWrapper::atomic::accelerated::Add(fheat_p(ix + a, iy + b, iz + c), qp);
                         portableWrapper::atomic::accelerated::Add(fheat_n(ix + a, iy + b, iz + c), qn);
+                        if (sbud) portableWrapper::atomic::accelerated::Add(sb_fcol(ix + a, iy + b, iz + c), 0.125*0.5*q_col);
                     }
                 }, Range(0,data.nx), Range(0,data.ny), Range(0,data.nz));
                 portableWrapper::fence();
@@ -437,6 +445,7 @@ namespace TWOFLUID
                     dataNeutral.energy(ix,iy,iz) += fheat_n(ix,iy,iz)/data.cv(ix,iy,iz)/dataNeutral.rho(ix,iy,iz);
                 }, Range(1,data.nx), Range(1,data.ny), Range(1,data.nz));
                 portableWrapper::fence();
+                if (sbud) { sb_fhp = fheat_p; sb_fhn = fheat_n; }
             }
             // Vertex-centred velocities: vertices 0..n (LARE's own update range)
             portableWrapper::applyKernel(LAMBDA(T_indexType ix, T_indexType iy, T_indexType iz) {
@@ -450,6 +459,10 @@ namespace TWOFLUID
             portableWrapper::fence();
             // Ghost cells follow the interior (also between explicit sub-steps, whose sources use them)
             refreshSourceGhosts();
+            if (sbud) {
+                portableWrapper::fence();
+                sourceBudgetAfter(data, dataNeutral, vfh ? &sb_fcol : nullptr, vfh ? &sb_fhp : nullptr, vfh ? &sb_fhn : nullptr);
+            }
         }
         
     };
