@@ -5,7 +5,8 @@ sheet (nl: collisional rates, nlrad: with radiative rates), and SAMS nlrad with 
 Sheet values are means over 0 < x < 0.2; the front is the steepest drop of the plasma density beyond x = 0.05.
 usage: python3 scripts/overnight1207_compare.py [SAMS run directory]
   (default: runs/overnight_20261207; e.g. runs/sams_boltz_20261208 for the rerun after the interpolation fix.
-  PIP and test D are always read from runs/overnight_20261207.)
+  PIP and test D are read from runs/overnight_20261207; set PIP_DIR to read PIP from elsewhere, e.g.
+  PIP_DIR=runs/pip_ref_92ab4aa for the references with the level-energy fixes.)
 """
 import os, sys, glob
 import numpy as np
@@ -13,6 +14,7 @@ from collonly_compare import load_pip, load_sams
 
 Q = "/home/snow/Documents/SAMS/TwoFluidWIP/runs/overnight_20261207"
 QS = sys.argv[1] if len(sys.argv) > 1 else Q
+QP = os.environ.get("PIP_DIR", Q)
 
 
 def sams(name, k, d=None):
@@ -21,7 +23,7 @@ def sams(name, k, d=None):
 
 
 def pip(name, k):
-    p = f"{Q}/pip_{name}/out/t{k:04d}.h5"
+    p = f"{QP}/pip_{name}/out/t{k:04d}.h5"
     return load_pip(p) if os.path.exists(p) else None
 
 
