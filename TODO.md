@@ -21,14 +21,6 @@ Open work on the two-fluid (plasma–neutral) model. Details and results are in 
 - **Early-time gap** (about +15% sheet temperature at t = 2, not changed by the PIP fixes or the friction form). It
   shrinks with resolution, so it is probably the different numerical dissipation of the two codes at the
   under-resolved sheet; shock viscosity is not the cause (more viscosity cools the sheet).
-- **Radiative front speed.** Against the fixed PIP references the nl front gap stays at 0.04 to t = 100, but the
-  nlrad front gap still grows (0.08 at t = 10 to 0.48 at t = 100, dx = 0.04). The radiative terms are not the
-  cause (checked 2026-12-10): PIP's recombination-cooling table equals SAMS's Milne + stimulated formula to 4
-  digits (also NEI's derivation on the PIP `nei` branch), the photoionisation excess energies are identical,
-  Gamma_rec at the same (T_p, rho_p) agrees to 0.15%, the level populations and Gamma_ion to ~0.5%, and the far
-  field (x = 200) stays the same to t = 100. The nlrad sheet gap at t = 10 halves with dx (+21% -> +9%), so the
-  next test is nlrad t = 100 at dx = 0.02 in both codes (SAMS ~2 days on 6 ranks).
-
 ## Numerics
 
 - **Analytic relaxation of the drift** for the collisional momentum exchange at each vertex (an unconditionally
@@ -39,6 +31,11 @@ Open work on the two-fluid (plasma–neutral) model. Details and results are in 
   in either code at dx = 0.02.
 
 ## Done
+
+- **Radiative front speed** (2026-12-12, `runs/nlrad_t100_dx002/summary.txt`). The radiative terms and rates agree
+  between the codes (checked 2026-12-10). At dx = 0.02 the nlrad front gap grows to 0.20 by t = 100 (0.48 at
+  dx = 0.04) and the fronts converge towards each other (SAMS 4.58 -> 4.45, PIP 4.10 -> 4.25): numerical, as for nl.
+  The sheet temperature gap at dx = 0.02 stays at +9% from t = 10 to 100.
 
 - **PIP level-energy fixes** (PIP 92ab4aa; references rerun in `runs/pip_ref_92ab4aa`, comparison
   `runs/sams_boltz_20261208/summary_pipfix.txt`). The nl sheet temperature gap at t = 10 is now +14/+11/+7% at
